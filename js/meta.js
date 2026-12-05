@@ -294,3 +294,50 @@ export async function mp3Fix(blob) {
   w(4 + side + 8, audio.length); w(4 + side + 12, bytes);
   return { dur, blob: new Blob([blob.slice(0, hasHead ? f0 : a0), x, blob.slice(a0)], { type }) };
 }
+
+// The real length of an M4A/MP4 file. YouTube audio is "fragmented" MP4, whose header Safari can misread
+// (the song shows twice as long): sum the fragments (sidx index, or each fragment's samples).
+export async function mp4Dur(blob) {
+  const v = new DataView(await blob.arrayBuffer()), n = v.byteLength;
+  const u32 = o => v.getUint32(o), u64 = o => v.getUint32(o) * 4294967296 + v.getUint32(o + 4);
+  const typ = o => String.fromCharCode(v.getUint8(o), v.getUint8(o + 1), v.getUint8(o + 2), v.getUint8(o + 3));
+  let mdhd = 0, scale = 0, sidx = 0, trunSum = 0, trexDef = 0, frag = false;
+  const walk = (a, b, tfhdDef) => {
+    for (let p = a; p + 8 <= b;) {
+      let size = u32(p), hdr = 8; const t = typ(p + 4);
+      if (size === 1) { size = u64(p + 8); hdr = 16; } else if (size === 0) size = b - p;
+      if (size < 8 || p + size > b) break;
+      const c = p + hdr;
+      if (['moov', 'trak', 'mdia', 'minf', 'stbl', 'mvex'].includes(t)) walk(c, p + size);
+      else if (t === 'moof') { frag = true; walk(c, p + size); }
+      else if (t === 'traf') { const box = { def: trexDef }; walkTraf(c, p + size, box); }
+      else if (t === 'mdhd') { const ver = v.getUint8(c); if (ver === 1) { scale = u32(c + 20); mdhd = u64(c + 24); } else { scale = u32(c + 12); mdhd = u32(c + 16); } }
+      else if (t === 'trex') trexDef = u32(c + 12);
+      else if (t === 'sidx' && !sidx) {
+        const ver = v.getUint8(c), ts = u32(c + 8); let q = c + 12 + (ver ? 16 : 8) + 2;
+        const cnt = v.getUint16(q); q += 2; let sum = 0;
+        for (let i = 0; i < cnt; i++) { sum += u32(q + 4); q += 12; }
+        if (ts) sidx = sum / ts;
+      }
+      p += size;
+    }
+  };
+  const walkTraf = (a, b, box) => {
+    for (let p = a; p + 8 <= b;) {
+      const size = u32(p), t = typ(p + 4), c = p + 8;
+      if (size < 8) break;
+      if (t === 'tfhd') { const fl = u32(c) & 0xffffff; let q = c + 8; if (fl & 1) q += 8; if (fl & 2) q += 4; if (fl & 8) box.def = u32(q); }
+      if (t === 'trun') {
+        const fl = u32(c) & 0xffffff, cnt = u32(c + 4); let q = c + 8; if (fl & 1) q += 4; if (fl & 4) q += 4;
+        const per = ((fl & 0x100) ? 4 : 0) + ((fl & 0x200) ? 4 : 0) + ((fl & 0x400) ? 4 : 0) + ((fl & 0x800) ? 4 : 0);
+        if (fl & 0x100) for (let i = 0; i < cnt; i++) trunSum += u32(q + i * per);
+        else trunSum += cnt * box.def;
+      }
+      p += size;
+    }
+  };
+  walk(0, n);
+  if (sidx) return sidx;
+  if (frag && trunSum && scale) return trunSum / scale;
+  return scale ? mdhd / scale : 0;
+}

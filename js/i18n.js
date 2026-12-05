@@ -1,6 +1,6 @@
 const ru = {
   look: 'Внешний вид', hapticsSub: 'Лёгкая вибрация при нажатиях (iPhone с iOS 18+)',
-  repeatMode: 'Повтор', repeatSub: 'Что играет, когда список закончился',
+  skipSec: 'Перемотка кнопками', skipSub: 'На сколько секунд прыгают кнопки назад/вперёд в плеере', skipOwn: 'Своё значение, сек:', repeatMode: 'Повтор', repeatSub: 'Что играет, когда список закончился',
   rp_off: 'Выкл', rp_all: 'По кругу', rp_one: 'Один трек',
   resumeOpt: 'Продолжать с места', resumeSub: 'Помнить очередь и позицию трека после закрытия приложения',
   soundSec: 'Звук', off: 'выкл', fxOffNote: 'Эквалайзер и плавное нарастание выключены — так музыка не обрывается, когда сворачиваешь приложение.',
@@ -109,7 +109,7 @@ const ru = {
 
 const en = {
   look: 'Appearance', hapticsSub: 'Light vibration on taps (iPhone with iOS 18+)',
-  repeatMode: 'Repeat', repeatSub: 'What plays when the list ends',
+  skipSec: 'Skip buttons', skipSub: 'How many seconds the back/forward buttons in the player jump', skipOwn: 'Custom, sec:', repeatMode: 'Repeat', repeatSub: 'What plays when the list ends',
   rp_off: 'Off', rp_all: 'Loop all', rp_one: 'One track',
   resumeOpt: 'Resume where you left off', resumeSub: 'Remember the queue and position after the app is closed',
   soundSec: 'Sound', off: 'off', fxOffNote: 'Equalizer and fade‑in are off — this way music keeps playing when you leave the app.',

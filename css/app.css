@@ -267,7 +267,6 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px;
 .full .stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 14px 0; }
 .full .bigcov { width: min(84vw, 46vh, 420px); aspect-ratio: 1; height: auto; border-radius: 22px; box-shadow: 0 24px 60px rgba(0,0,0,.5); transition: transform .35s; }
 .full .bigcov svg.i { width: 36%; height: 36%; }
-.full.paused .bigcov { transform: scale(.88); }
 .full .meta { display: flex; align-items: center; gap: 10px; }
 .full .meta .tinfo .tt { font-size: 21px; }
 .full .meta .tinfo .ts { font-size: 16px; }
@@ -344,4 +343,5 @@ html, button, a, input, label { touch-action: manipulation; }
 @keyframes swapN { from { opacity: 0; transform: translateX(28%) scale(.9); } to { opacity: 1; transform: none; } }
 @keyframes swapP { from { opacity: 0; transform: translateX(-28%) scale(.9); } to { opacity: 1; transform: none; } }
 @keyframes fadeIn { from { opacity: 0; } }
-.full.swap.paused .bigcov { animation: none; }
+
+.full .ctrls .ibtn.small.skipb svg.i { width: 30px; height: 30px; }

@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { mp3Fix } from './meta.js';
+import { mp3Fix, mp4Dur } from './meta.js';
 
 export const BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const PRESETS = {
@@ -136,13 +136,22 @@ const trueDur = () => {
   const d = audio.duration, t = getTrack(state.current);
   const r = t?.realDur;
   if (r && (!isFinite(d) || !d || d > r * 1.04)) return r;
+  // a download whose file claims to be far longer than the song (silence after it): trust the catalogue
+  const c = t?.duration;
+  if (!r && c > 20 && t.source !== 'file' && isFinite(d) && d > c * 1.5) return c;
   return isFinite(d) && d ? d : (t?.duration || 0);
 };
 export const duration = trueDur;
 
 async function fixMp3(id, blob) {
   const t = getTrack(id);
-  if (!t || t.mp3chk >= 2 || !/mpeg|mp3/.test(blob.type || t.type || '')) return blob;
+  if (!t || t.mp3chk >= 2) return blob;
+  const ty = blob.type || t.type || '';
+  if (/mp4|m4a|aac|quicktime/.test(ty)) {
+    try { const d = await mp4Dur(blob); t.mp3chk = 2; if (d > 1) { t.realDur = d; t.duration = Math.round(d); } onMeta(t); } catch {}
+    return blob;
+  }
+  if (!/mpeg|mp3/.test(ty)) return blob;
   try {
     const f = await mp3Fix(blob);
     t.mp3chk = 2;
@@ -159,7 +168,7 @@ let loadTok = 0;
 // xf: crossfade seconds (0 = plain switch)
 async function load(i, autoplay = true, xf = 0) {
   const tok = ++loadTok;
-  endFading = false;
+  endFading = false; pausedAt = null;
   commitListen();
   const wasPlaying = state.playing && !audio.paused;
   state.index = i;
@@ -199,7 +208,9 @@ async function load(i, autoplay = true, xf = 0) {
 }
 
 // fades: resume/start fade in, pause fades out, songs crossfade into each other
-let fadeToken = 0, endFading = false, pre = null, seekTok = 0;
+let fadeToken = 0, endFading = false, pre = null, pausedAt = null;
+// where the song is: while paused it is exactly where pause was pressed (the fade-out doesn't move it)
+export const position = () => pausedAt ?? audio.currentTime;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const nextIndex = () => state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
@@ -218,9 +229,14 @@ export async function play(fade = true) {
   const smooth = cfg.fadeIn;
   els.forEach(e => { if (e !== audio) { e.pause(); fadeTo(0, 0, e); } });
   if (smooth) fadeTo(0, 0); else fadeTo(1, 0);
+  // resume exactly where pause was pressed (iOS may move or reset the position of a paused element)
+  const want = pausedAt;
+  if (want != null && Math.abs(audio.currentTime - want) > 0.05) { try { audio.currentTime = want; } catch {} }
   state.playing = true; emit();
   try { await audio.play(); } catch (e) { console.warn(e); state.playing = false; emit(); return; }
+  if (want != null && Math.abs(audio.currentTime - want) > 0.5) { try { audio.currentTime = want; } catch {} }
   if (token !== fadeToken) return;
+  pausedAt = null;
   // resume after a pause: the full fade; a new track: a short one
   if (smooth) fadeTo(1, fade && audio.currentTime > 0.5 ? fadeSec() : Math.min(0.5, fadeSec()));
 }
@@ -248,6 +264,7 @@ function fadeTo(v, sec, a = audio) {
 export async function pause() {
   const token = ++fadeToken;
   const wasPlaying = !audio.paused;
+  if (pausedAt == null) pausedAt = audio.currentTime;
   state.playing = false; emit();
   if (wasPlaying && cfg.fadeIn) {
     fadeTo(0, Math.min(1.2, fadeSec()));
@@ -261,8 +278,15 @@ export function stop() { ++fadeToken; els.forEach(e => e.pause()); state.playing
 export function seek(t) {
   if (endFading && state.playing) fadeTo(1, 0);
   endFading = false;
+  if (!state.playing) pausedAt = t;
   audio.currentTime = t; lastT = t;
   emit('time');
+}
+
+export function skip(dir) {
+  if (!state.current) return;
+  const d = trueDur();
+  seek(Math.max(0, Math.min(d ? d - 0.3 : Infinity, position() + dir * (+cfg.skipSec || 15))));
 }
 
 export function setQueue(ids, start = 0, { shuffle } = {}) {
@@ -302,6 +326,7 @@ export async function restore(queue, index, t) {
   await load(clampIdx(index, q.length), false);
   if (t > 0) {
     const set = () => { try { audio.currentTime = t; lastT = t; emit('time'); } catch {} };
+    pausedAt = t;
     audio.readyState >= 1 ? set() : audio.addEventListener('loadedmetadata', set, { once: true });
   }
 }
@@ -370,8 +395,8 @@ if ('mediaSession' in navigator) {
   h('nexttrack', () => next());
   h('previoustrack', () => prev());
   h('seekto', e => seek(e.seekTime));
-  h('seekbackward', e => seek(Math.max(0, audio.currentTime - (e.seekOffset || 10))));
-  h('seekforward', e => seek(Math.min(audio.duration || 0, audio.currentTime + (e.seekOffset || 10))));
+  h('seekbackward', () => skip(-1));
+  h('seekforward', () => skip(1));
 }
 
 // listeners on both elements, acting only for the current one

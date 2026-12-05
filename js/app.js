@@ -7,12 +7,12 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.5.1';
+const VERSION = '1.6.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
   lang: (navigator.language || 'ru').startsWith('ru') || (navigator.language || '').startsWith('uk') ? 'ru' : 'en',
-  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, audioFx: false, resume: true, bottomAdj: 0, v: 3,
+  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, skipSec: 15, audioFx: false, resume: true, bottomAdj: 0, v: 3,
   eqOn: false, eq: P.PRESETS.flat.slice(), eqPreset: 'flat',
   autoLyrics: true, whisper: 'Xenova/whisper-base', aiLang: 'auto',
   sortKey: 'addedAt', sortDir: 'desc', shuffle: false, repeat: 'all',
@@ -776,6 +776,8 @@ function settingsView() {
   <div class="group">
     <div class="cell col"><div class="row"><span class="ico">${icon('repeat')}</span><span class="lbl">${T('repeatMode')}<div class="muted sub">${T('repeatSub')}</div></span></div>${seg('repeat', [['off', T('rp_off')], ['all', T('rp_all')], ['one', T('rp_one')]])}</div>
     ${sw('resume', T('resumeOpt'), 'play', T('resumeSub'))}
+    <div class="cell col"><div class="row"><span class="ico">${skipIcon(1)}</span><span class="lbl">${T('skipSec')}<div class="muted sub">${T('skipSub')}</div></span></div>${seg('skipSec', [5, 10, 15, 20, 30].map(v => [v, v + ' ' + T('sec')]))}
+      <div class="row" style="gap:10px;margin-top:8px"><span class="muted" style="font-size:14px">${T('skipOwn')}</span><input class="tinput" type="number" inputmode="numeric" min="1" max="600" data-set="skipSec" value="${st.skipSec}" style="width:90px;text-align:center"></div></div>
   </div>
   <div class="sec">${T('soundSec')}</div>
   <div class="group">
@@ -844,6 +846,12 @@ function renderSelBar() {
 }
 
 let lyr = null, lyrIdx = -1, lyrTouch = 0;
+// circular arrow with the number of seconds inside
+function skipIcon(dir) {
+  const n = S.set.skipSec || 15;
+  const arc = dir < 0 ? '<path d="M4.5 9A8 8 0 1 1 4 13"/><path d="M4 4.5V9h4.5"/>' : '<path d="M19.5 9A8 8 0 1 0 20 13"/><path d="M20 4.5V9h-4.5"/>';
+  return `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${arc}<text x="12" y="15.6" text-anchor="middle" font-size="${n > 99 ? 6 : 8}" font-weight="700" fill="currentColor" stroke="none" font-family="-apple-system,system-ui,sans-serif">${n}</text></svg>`;
+}
 function renderFull(swap) {
   const t = tr(P.state.current);
   if (!t) { closeFull(); return; }
@@ -854,7 +862,7 @@ function renderFull(swap) {
     ${u ? `<div class="bgblur" style="background-image:url(${u})"></div>` : `<div class="bgblur" style="background:${gradFor(t.id)}"></div>`}
     <div class="top"><button class="ibtn plain" data-a="closeFull">${icon('down')}</button>
       <div style="font-size:12px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;opacity:.75">${T('nowPlaying')}</div>
-      <button class="ibtn plain" data-a="tmenu" data-id="${t.id}">${icon('more')}</button></div>
+      <span style="display:flex;gap:2px"><button class="ibtn plain" data-a="queue">${icon('queue')}</button><button class="ibtn plain" data-a="tmenu" data-id="${t.id}">${icon('more')}</button></span></div>
     <div class="stage" id="stage">${lyricsMode ? lyricsHTML(t) : coverHTML(t, 'bigcov')}</div>
     <div class="meta"><div class="tinfo"><div class="tt">${esc(t.title)}</div><div class="ts">${esc(artistOf(t))}${t.album ? ' — ' + esc(t.album) : ''}</div></div>
       <button class="ibtn" data-a="favCur">${icon(t.favorite ? 'heartf' : 'heart')}</button></div>
@@ -862,9 +870,11 @@ function renderFull(swap) {
     <div class="times"><span id="tcur">0:00</span><span class="muted" id="tplays">${T('playsN', t.playCount || 0)}</span><span id="tleft">-0:00</span></div>
     <div class="ctrls">
       <button class="ibtn small ${st.shuffle ? 'on' : ''}" data-a="shuffle">${icon('shuffle')}</button>
+      <button class="ibtn small skipb" data-a="skipB">${skipIcon(-1)}</button>
       <button class="ibtn" data-a="prev">${icon('prev')}</button>
       <button class="bigplay" data-a="toggle">${icon(st.playing ? 'pause' : 'play')}</button>
       <button class="ibtn" data-a="next">${icon('next')}</button>
+      <button class="ibtn small skipb" data-a="skipF">${skipIcon(1)}</button>
       <button class="ibtn small ${st.repeat !== 'off' ? 'on' : ''}" data-a="repeat" style="position:relative">${icon('repeat')}${st.repeat === 'one' ? '<span class="badge1">1</span>' : ''}</button>
     </div>
     <div class="bottom">
@@ -890,6 +900,7 @@ function renderFull(swap) {
   full.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0 - 14; if (dy > 0) { full.style.animation = 'none'; full.style.transition = 'none'; full.style.transform = `translateY(${dy}px)`; } }, { passive: true });
   full.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 144) closeFull(); else { full.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1)'; full.style.transform = ''; } });
   updateTime();
+  if (swap) setTimeout(() => $('.full')?.classList.remove('swap', 'next', 'prev'), 600);
 }
 function lyricsHTML(t) {
   lyr = parseLRC(t.lyrics);
@@ -904,7 +915,7 @@ function lyricsHTML(t) {
     </div></div>`;
 }
 function updateTime() {
-  const a = P.el, d = P.duration() || 0, c = Math.min(a.currentTime || 0, d || Infinity);
+  const d = P.duration() || 0, c = Math.min(P.position() || 0, d || Infinity);
   const bar = $('#minibar'); if (bar) bar.style.width = (d ? c / d * 100 : 0) + '%';
   if (!S.full) return;
   const seek = $('#seek');
@@ -1325,6 +1336,8 @@ const A = {
   open: d => { tap(); S.stack.push({ type: d.type, id: d.id }); render(); },
   toggle: () => { tap(); P.toggle(); },
   next: () => { tap(); P.next(); },
+  skipB: () => { tap(); P.skip(-1); },
+  skipF: () => { tap(); P.skip(1); },
   prev: () => { tap(); P.prev(); },
   shuffle: () => { tap(); P.toggleShuffle(); S.set.shuffle = P.state.shuffle; saveSet(); },
   repeat: () => { tap(); P.cycleRepeat(); S.set.repeat = P.state.repeat; saveSet(); toast(T('rp_' + P.state.repeat), { ms: 1200 }); },
@@ -1516,6 +1529,7 @@ function setSetting(k, v) {
   if (k === 'theme') applyTheme();
   if (k === 'haptics') setHaptics(v);
   if (k === 'fadeIn') P.configure({ fadeIn: v });
+  if (k === 'skipSec') { S.set.skipSec = Math.max(1, Math.min(600, Math.round(+v) || 15)); saveSet(); P.configure({ skipSec: S.set.skipSec }); render(); }
   if (k === 'repeat') P.setRepeat(v);
   if (k === 'audioFx') {
     P.configure({ audioFx: v });
@@ -1578,7 +1592,7 @@ function saveNow(force) {
   nowSaved = Date.now();
   const st = P.state;
   if (!st.queue.length) { localStorage.removeItem('vibra.now'); return; }
-  localStorage.setItem('vibra.now', JSON.stringify({ queue: st.queue, index: st.index, t: P.el.currentTime || 0 }));
+  localStorage.setItem('vibra.now', JSON.stringify({ queue: st.queue, index: st.index, t: P.position() || 0 }));
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(true); });
 addEventListener('pagehide', () => saveNow(true));
@@ -1593,7 +1607,7 @@ async function boot() {
   await loadAll();
   P.init({
     getTrack: tr, onPlayed, coverUrl, onMeta: t => saveTrack(t),
-    config: { audioFx: S.set.audioFx, fadeIn: S.set.fadeIn, fadeSec: S.set.fadeSec, eqOn: S.set.eqOn, eq: S.set.eq },
+    config: { audioFx: S.set.audioFx, fadeIn: S.set.fadeIn, fadeSec: S.set.fadeSec, skipSec: S.set.skipSec || 15, eqOn: S.set.eqOn, eq: S.set.eq },
     shuffle: S.set.shuffle, repeat: S.set.repeat,
   });
   render();
