@@ -1,84 +1,101 @@
-// Device-to-device transfer (computer → phone, iPhone ↔ iPad ↔ iPod) over WebRTC.
-// The PeerJS broker is used only to find the other device; the files go peer-to-peer
-// (over the local Wi‑Fi when both devices are on it).
-const PEERJS = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';
-const PREFIX = 'vibra-x-';
-const CHUNK = 64 * 1024;
-
-let loading;
-function loadPeer() {
-  if (window.Peer) return Promise.resolve(window.Peer);
-  if (loading) return loading;
-  loading = new Promise((res, rej) => {
-    const s = document.createElement('script');
-    s.src = PEERJS; s.onload = () => res(window.Peer); s.onerror = () => { loading = null; rej(new Error('peerjs')); };
-    document.head.appendChild(s);
-  });
-  return loading;
-}
+// Device-to-device transfer by a 6-digit code (computer ↔ phone, iPhone ↔ iPad ↔ iPod, any networks).
+// Files go through a public Piping Server (ppng.io): a pure relay that streams the sender's upload
+// straight into the receiver's download and stores nothing. Works through any Wi‑Fi / mobile network,
+// no accounts, no keys. Each file is split into 4 parallel streams for speed.
+const HOSTS = ['https://ppng.io'];
+const PARTS = 4;
 
 export const newCode = () => String(Math.floor(100000 + Math.random() * 900000));
+const path = (host, code, n, k) => `${host}/vibra-x-${code}-${n}-${k}`;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// onFile({ meta, blob, cover }) ; onStatus(kind, data)
-export async function receive(code, { onFile, onStatus }) {
-  const Peer = await loadPeer();
-  const peer = new Peer(PREFIX + code);
-  peer.on('open', () => onStatus('waiting'));
-  peer.on('error', e => onStatus('error', e));
-  peer.on('connection', conn => {
-    let cur = null;
-    conn.on('open', () => onStatus('connected'));
-    conn.on('data', async msg => {
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.k === 'file') { cur = { meta: msg.meta, parts: [], got: 0, cover: null }; onStatus('file', msg.meta); }
-      else if (msg.k === 'cover' && cur) cur.cover = new Blob([msg.data], { type: msg.type || 'image/jpeg' });
-      else if (msg.k === 'c' && cur) { cur.parts.push(msg.data); cur.got += msg.data.byteLength; onStatus('progress', { got: cur.got, size: cur.meta.size, name: cur.meta.title || cur.meta.fileName }); }
-      else if (msg.k === 'eof' && cur) {
-        const f = cur; cur = null;
-        const blob = new Blob(f.parts, { type: f.meta.type || 'audio/mpeg' });
-        await onFile({ meta: f.meta, blob, cover: f.cover });
-        conn.send({ k: 'ack' });
-      } else if (msg.k === 'done') onStatus('done');
-    });
-    conn.on('close', () => onStatus('closed'));
+function blobToB64(b) {
+  return new Promise(res => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = () => res(''); r.readAsDataURL(b); });
+}
+function b64ToBlob(s, type) {
+  const bin = atob(s); const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return new Blob([u], { type });
+}
+
+// GET that waits for the sender; retries if the connection drops while waiting.
+async function pull(url, signal, onBytes) {
+  for (;;) {
+    if (signal.aborted) throw new Error('aborted');
+    try {
+      const r = await fetch(url, { signal, cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (!onBytes || !r.body) return await r.blob();
+      const reader = r.body.getReader(); const parts = [];
+      for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); onBytes(value.length); }
+      return new Blob(parts);
+    } catch (e) {
+      if (signal.aborted) throw e;
+      await sleep(1000);
+    }
+  }
+}
+
+// POST that waits for the receiver; reports upload progress.
+function push(url, body, onProgress, signal) {
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    x.upload.onprogress = e => onProgress?.(e.loaded);
+    x.onload = () => (x.status >= 200 && x.status < 300 ? res() : rej(new Error('HTTP ' + x.status)));
+    x.onerror = () => rej(new Error('network'));
+    x.ontimeout = () => rej(new Error('timeout'));
+    signal?.addEventListener('abort', () => { x.abort(); rej(new Error('aborted')); });
+    x.send(body);
   });
-  return () => { try { peer.destroy(); } catch {} };
+}
+
+// onFile({ meta, blob, cover }) ; onStatus(kind, data). Returns stop().
+export async function receive(code, { onFile, onStatus }) {
+  const ctl = new AbortController(); const { signal } = ctl;
+  const host = HOSTS[0];
+  (async () => {
+    onStatus('waiting');
+    try {
+      for (let n = 0; ; n++) {
+        const head = JSON.parse(await (await pull(path(host, code, n, 'h'), signal)).text());
+        if (head.done) { onStatus('done'); break; }
+        if (n === 0) onStatus('connected');
+        onStatus('file', head.meta);
+        let got = 0;
+        const tick = b => { got += b; onStatus('progress', { got, size: head.size, name: head.meta.title || head.meta.fileName }); };
+        const pieces = await Promise.all(Array.from({ length: head.parts }, (_, i) => pull(path(host, code, n, 'p' + i), signal, tick)));
+        const blob = new Blob(pieces, { type: head.type || 'audio/mpeg' });
+        const cover = head.cover ? b64ToBlob(head.cover, head.coverType || 'image/jpeg') : null;
+        await onFile({ meta: head.meta, blob, cover });
+      }
+    } catch (e) { if (!signal.aborted) onStatus('error', e); }
+  })();
+  return () => ctl.abort();
 }
 
 // items: [{ meta, blob, cover }]
 export async function send(code, items, onStatus) {
-  const Peer = await loadPeer();
-  const peer = new Peer();
-  await new Promise((res, rej) => { peer.on('open', res); peer.on('error', rej); setTimeout(() => rej(new Error('timeout')), 15000); });
-  const conn = peer.connect(PREFIX + code, { reliable: true, serialization: 'binary' });
-  await new Promise((res, rej) => {
-    conn.on('open', res);
-    peer.on('error', rej);
-    setTimeout(() => rej(new Error('timeout')), 15000);
-  });
-  let acks = 0;
-  conn.on('data', m => { if (m && m.k === 'ack') acks++; });
+  const host = HOSTS[0];
   const total = items.reduce((a, b) => a + b.blob.size, 0);
-  let sent = 0;
+  let base = 0;
   for (let n = 0; n < items.length; n++) {
     const { meta, blob, cover } = items[n];
-    conn.send({ k: 'file', meta: { ...meta, size: blob.size, type: blob.type } });
-    if (cover) conn.send({ k: 'cover', type: cover.type, data: await cover.arrayBuffer() });
-    for (let p = 0; p < blob.size; p += CHUNK) {
-      const data = await blob.slice(p, p + CHUNK).arrayBuffer();
-      conn.send({ k: 'c', data });
-      sent += data.byteLength;
-      onStatus?.('progress', { sent, total, index: n, count: items.length });
-      const dc = conn.dataChannel;
-      while (dc && dc.bufferedAmount > 4 * 1024 * 1024) await new Promise(r => setTimeout(r, 30));
-    }
-    conn.send({ k: 'eof' });
-    const want = n + 1;
-    const t0 = Date.now();
-    while (acks < want && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 50));
+    const parts = blob.size > 256 * 1024 ? PARTS : 1;
+    const head = { meta, size: blob.size, type: blob.type, parts, cover: cover ? await blobToB64(cover) : '', coverType: cover?.type || '' };
+    // the header waits until the receiver is there; 2 minutes for the first file
+    await withTimeout(push(path(host, code, n, 'h'), JSON.stringify(head)), n === 0 ? 120000 : 60000);
+    if (n === 0) onStatus?.('connected');
+    const step = Math.ceil(blob.size / parts); const done = new Array(parts).fill(0);
+    await Promise.all(Array.from({ length: parts }, (_, i) => push(path(host, code, n, 'p' + i), blob.slice(i * step, (i + 1) * step), b => {
+      done[i] = b; onStatus?.('progress', { sent: base + done.reduce((a, c) => a + c, 0), total, index: n, count: items.length });
+    })));
+    base += blob.size;
   }
-  conn.send({ k: 'done' });
-  await new Promise(r => setTimeout(r, 500));
-  peer.destroy();
+  await withTimeout(push(path(host, code, items.length, 'h'), JSON.stringify({ done: true })), 30000).catch(() => {});
   onStatus?.('done');
+}
+
+function withTimeout(p, ms) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 }

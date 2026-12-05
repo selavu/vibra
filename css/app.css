@@ -13,7 +13,7 @@
   --blur: rgba(18,18,24,.78);
   --cover-filter: none;
   --safe-t: env(safe-area-inset-top, 0px);
-  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-b: min(34px, env(safe-area-inset-bottom, 0px));
   --tabs-h: 56px;
   --mini-h: 64px;
   /* bottom padding of the tab bar: safe area, adjusted by JS when iOS already cut it off */
@@ -52,6 +52,11 @@
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+/* iOS 26 home-screen apps: the viewport comes out shorter than the screen by the status bar unless the
+   page is at least screen-tall (WebKit 301108). Making html screen-tall gives the app the full screen. */
+@media (display-mode: standalone) {
+  html { height: min(100lvh, calc(100% + env(safe-area-inset-top, 0px))); }
+}
 body {
   font: 16px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased; overscroll-behavior: none;

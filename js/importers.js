@@ -71,21 +71,26 @@ async function tryFetchBlob(urls, minSize = 2000) {
 
 async function tikwmInfo(url) {
   let last = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     for (const host of TIKWM) {
       try {
-        const r = await fetch(`${host}/api/?hd=1&url=${encodeURIComponent(url)}`);
+        const r = await fetchT(`${host}/api/?hd=1&url=${encodeURIComponent(url)}`, {}, 12000);
         const txt = await r.text();
+        if (!txt.trim()) { last = 'empty'; continue; }
         if (txt.trim().startsWith('<')) { last = 'cloudflare'; continue; }
         const j = JSON.parse(txt);
         if (j.code === 0 && j.data) return j.data;
         last = j.msg || 'api';
-        if (/limit/i.test(last)) await new Promise(r => setTimeout(r, 1200));
-      } catch (e) { last = e.message || 'network'; }
+        if (/parsing is failed|not found|private/i.test(last)) throw new StepError('api', last);
+      } catch (e) { if (e.step) throw e; last = e.message || 'network'; }
     }
-    await new Promise(r => setTimeout(r, 1000 + attempt * 800));
+    await new Promise(r => setTimeout(r, 1200));
   }
   throw new StepError('api', last);
+}
+function fetchT(url, opts = {}, ms = 15000) {
+  const c = new AbortController(); const t = setTimeout(() => c.abort(), ms);
+  return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(t));
 }
 
 export async function fetchTikTok(url, onStatus) {
@@ -94,8 +99,8 @@ export async function fetchTikTok(url, onStatus) {
   const idFromUrl = (url.match(/\/(?:video|photo)\/(\d{8,})/) || [])[1];
   let d = null, apiErr = null;
   try { d = await tikwmInfo(url); } catch (e) { apiErr = e; }
+  if (!d) return fetchViaCobalt(url, onStatus);
   const id = d?.id || idFromUrl;
-  if (!d && !id) throw apiErr || new StepError('api', 'no data');
   const mi = d?.music_info || {};
   onStatus?.('download');
   // 1) the sound itself (mp3); 2) tikwm's own video proxy (has CORS); 3) TikTok CDN video
@@ -107,7 +112,7 @@ export async function fetchTikTok(url, onStatus) {
     ] : []) || await tryFetchBlob([d?.play, d?.hdplay, d?.wmplay]);
     if (blob) { type = 'video/mp4'; fileExt = 'mp4'; }
   }
-  if (!blob) throw new StepError('download', apiErr ? apiErr.message : 'blocked');
+  if (!blob) return fetchViaCobalt(url, onStatus);
   const caption = (d?.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim();
   const isOriginal = !d || mi.original || /original sound|оригинальный звук|son original|sonido original/i.test(mi.title || '');
   let cover = null;
@@ -124,27 +129,136 @@ export async function fetchTikTok(url, onStatus) {
   });
 }
 
-// ---------- YouTube / Instagram via a cobalt server (yours or a friend's) ----------
-// Public free instances were shut down; any self-hosted cobalt (github.com/imputnet/cobalt) works.
-export async function fetchViaCobalt(server, url, onStatus, apiKey = '') {
-  if (!server) throw new StepError('server', 'no server');
+// ---------- YouTube / Instagram / TikTok / SoundCloud … via cobalt servers ----------
+// cobalt (github.com/imputnet/cobalt) is open-source; some community servers are open to everyone
+// without keys and allow browser requests. The list is kept in servers.json next to the app so it can
+// be refreshed without an app update; the user's own server (settings) is tried first.
+const COBALT_DEFAULT = ['https://cobaltapi.cjs.nz', 'https://rue-cobalt.xenon.zone'];
+let cobaltList = null;
+async function cobaltServers() {
+  if (!cobaltList) {
+    cobaltList = COBALT_DEFAULT;
+    try { const r = await fetchT('servers.json', { cache: 'no-store' }, 5000); const j = await r.json(); if (j.cobalt?.length) cobaltList = j.cobalt; } catch {}
+  }
+  const own = (localStorage.getItem('vibra.settings') && JSON.parse(localStorage.getItem('vibra.settings')).cobalt) || '';
+  return [...new Set([own, ...cobaltList].filter(Boolean).map(x => x.replace(/\/+$/, '')))];
+}
+
+async function streamBlob(url, onProgress) {
+  const r = await fetchT(url, {}, 300000);
+  if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
+  const total = +r.headers.get('content-length') || +r.headers.get('estimated-content-length') || 0;
+  const reader = r.body.getReader(); const parts = []; let got = 0;
+  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; onProgress?.(total ? Math.min(1, got / total) : null, got); }
+  return new Blob(parts, { type: (r.headers.get('content-type') || '').split(';')[0] });
+}
+
+const ytId = u => (u.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/) || [])[1];
+const cleanYt = s => s.replace(/\s*[\(\[](official|офиц|lyric|audio|video|music video|visuali[sz]er|hd|4k|remaster|клип|текст)[^\)\]]*[\)\]]/gi, '').replace(/\s+/g, ' ').trim();
+
+async function linkMeta(url, filename) {
+  const meta = {};
+  try {
+    if (isYouTube(url)) {
+      const j = await (await fetchT(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`, {}, 8000)).json();
+      let title = cleanYt(j.title || ''), artist = (j.author_name || '').replace(/\s*-\s*Topic$|VEVO$/i, '').trim();
+      const m = title.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+      if (m) { artist = m[1].trim(); title = m[2].trim(); }
+      Object.assign(meta, { title, artist });
+      const id = ytId(url);
+      for (const q of ['maxresdefault', 'hqdefault']) {
+        try { const c = await fetchT(`https://i.ytimg.com/vi/${id}/${q}.jpg`, {}, 8000); if (c.ok) { const b = await c.blob(); if (b.size > 2000) { meta.cover = b; break; } } } catch {}
+      }
+    } else if (isTikTok(url)) {
+      const j = await (await fetchT(`https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`, {}, 8000)).json();
+      Object.assign(meta, { title: (j.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'TikTok', artist: j.author_name || '' });
+      try { const c = await fetchT(j.thumbnail_url, {}, 8000); if (c.ok) meta.cover = await c.blob(); } catch {}
+    }
+  } catch {}
+  if (!meta.title && filename) meta.title = filename.replace(/\.[a-z0-9]+$/i, '').replace(/\s+-\s+[^-]+$/, '');
+  return meta;
+}
+
+// YouTube through Invidious instances with the API + browser access open (list from api.invidious.io).
+const INVIDIOUS_DEFAULT = ['https://yt.chocolatemoo53.com'];
+let invList = null;
+async function invidiousServers() {
+  if (invList) return invList;
+  let list = INVIDIOUS_DEFAULT.slice();
+  try { const j = await (await fetchT('servers.json', { cache: 'no-store' }, 5000)).json(); if (j.invidious?.length) list = j.invidious.concat(list); } catch {}
+  try {
+    const d = await (await fetchT('https://api.invidious.io/instances.json?sort_by=health', {}, 6000)).json();
+    for (const [, x] of d) if (x.type === 'https' && x.api && x.cors && x.uri) list.push(x.uri);
+  } catch {}
+  return (invList = [...new Set(list.map(x => x.replace(/\/+$/, '')))]);
+}
+async function fetchViaInvidious(url, onStatus) {
+  const id = ytId(url);
+  if (!id) throw new StepError('api', 'no id');
+  let lastErr = 'no server';
+  for (const host of await invidiousServers()) {
+    try {
+      const j = await (await fetchT(`${host}/api/v1/videos/${id}?local=true&fields=title,author,lengthSeconds,adaptiveFormats,error`, {}, 20000)).json();
+      if (j.error) { lastErr = j.error; if (/private|unavailable|removed|age/i.test(j.error)) throw new StepError('content', j.error); continue; }
+      const fmts = (j.adaptiveFormats || []).filter(f => /^audio\/mp4/.test(f.type || '')).sort((a, b) => (+b.bitrate || 0) - (+a.bitrate || 0));
+      if (!fmts.length) { lastErr = 'no audio'; continue; }
+      onStatus?.('download', 0);
+      const blob = await streamBlob(fmts[0].url, (p, got) => onStatus?.('download', fmts[0].clen ? got / fmts[0].clen : p, got));
+      if (blob.size < 1000 || /text|html/.test(blob.type)) { lastErr = 'empty'; continue; }
+      const meta = await linkMeta(url, `${j.author} - ${j.title}`);
+      if (!meta.title) { meta.title = cleanYt(j.title || ''); meta.artist = j.author || ''; }
+      meta.duration = +j.lengthSeconds || 0;
+      return makeTrack(new Blob([blob], { type: 'audio/mp4' }), { source: 'youtube', fileName: `${meta.title || id}.m4a`.replace(/[\\/:*?"<>|]/g, ''), meta });
+    } catch (e) { if (e.step === 'content') throw e; lastErr = e.message || 'network'; }
+  }
+  throw new StepError('api', lastErr);
+}
+
+export async function fetchYouTube(url, onStatus) {
+  try { return await fetchViaCobalt(url, onStatus); }
+  catch (e) { onStatus?.('fetch'); return fetchViaInvidious(url, onStatus); }
+}
+
+export async function fetchViaCobalt(url, onStatus) {
   onStatus?.('fetch');
-  const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
-  if (apiKey) headers.Authorization = 'Api-Key ' + apiKey;
-  const r = await fetch(server.replace(/\/+$/, '') + '/', {
-    method: 'POST', headers,
-    body: JSON.stringify({ url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '192', filenameStyle: 'basic' }),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!['tunnel', 'redirect'].includes(j.status) || !j.url) throw new StepError('api', j.error?.code || j.text || ('HTTP ' + r.status));
-  onStatus?.('download');
-  const blob = await tryFetchBlob([j.url], 1000);
-  if (!blob) throw new StepError('download', 'blocked');
-  let name = j.filename || 'audio.mp3';
-  if (!ext(name)) name += '.mp3';
-  return makeTrack(new Blob([blob], { type: blob.type || 'audio/mpeg' }), {
-    source: isYouTube(url) ? 'youtube' : isInstagram(url) ? 'instagram' : 'url', fileName: name,
-  });
+  const servers = await cobaltServers();
+  let lastErr = 'no server';
+  // audio first (mp3); some services (TikTok) give an empty audio stream, then take the video (sound is kept)
+  for (const mode of ['audio', 'auto']) {
+    for (const server of servers) {
+      try {
+        const r = await fetchT(server + '/', {
+          method: 'POST', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify(mode === 'audio'
+            ? { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '256', filenameStyle: 'basic' }
+            : { url, downloadMode: 'auto', videoQuality: '480', filenameStyle: 'basic' }),
+        }, 30000);
+        const j = await r.json().catch(() => ({}));
+        let dl = null; const filename = j.filename || '';
+        if (['tunnel', 'redirect'].includes(j.status)) dl = j.url;
+        else if (j.status === 'picker') dl = (mode === 'audio' && j.audio) || j.picker?.find(x => x.type === 'video')?.url;
+        if (!dl) {
+          lastErr = j.error?.code || ('HTTP ' + r.status);
+          if (/content\.(video|post)\.(unavailable|private)|age|login/.test(lastErr) && !isYouTube(url)) throw new StepError('content', lastErr);
+          continue;
+        }
+        onStatus?.('download', 0);
+        const blob = await streamBlob(dl, (p, got) => onStatus?.('download', p, got));
+        if (blob.size < 1000 || /text|json|html/.test(blob.type)) { lastErr = 'empty'; continue; }
+        const isVideo = mode === 'auto' && !/^audio/.test(blob.type) && !/\.(mp3|m4a|opus|ogg)$/i.test(filename);
+        const meta = await linkMeta(url, filename);
+        const type = isVideo ? 'video/mp4' : /mp3$/i.test(filename) || /mpeg/.test(blob.type) || mode === 'audio' ? 'audio/mpeg' : (blob.type || 'audio/mp4');
+        const e = isVideo ? 'mp4' : type === 'audio/mpeg' ? 'mp3' : (ext(filename) || 'm4a');
+        return makeTrack(new Blob([blob], { type }), {
+          source: isYouTube(url) ? 'youtube' : isInstagram(url) ? 'instagram' : isTikTok(url) ? 'tiktok' : 'url',
+          fileName: `${meta.title || 'audio'}.${e}`.replace(/[\\/:*?"<>|]/g, ''),
+          meta,
+        });
+      } catch (e) { if (e.step === 'content') throw e; lastErr = e.message || 'network'; }
+    }
+    if (isYouTube(url)) break; // YouTube video mode won't succeed where audio failed — Invidious is next
+  }
+  throw new StepError(/private|unavailable|age/i.test(lastErr) ? 'content' : 'api', lastErr);
 }
 
 // ---------- Podcasts (Apple Podcasts catalogue + the show's own RSS feed) ----------

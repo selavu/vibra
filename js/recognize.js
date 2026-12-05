@@ -49,6 +49,12 @@ export async function clipFromTrack(blob, seconds = 15) {
 }
 
 export async function recognize(blob, token = '') {
+  const r = await recognizeOnce(blob, token);
+  // keyless mode can come back empty when its daily share is used up: try AudD's public test key too
+  if (!r && !token) return recognizeOnce(blob, 'test').catch(() => null);
+  return r;
+}
+async function recognizeOnce(blob, token) {
   const fd = new FormData();
   fd.append('file', blob, blob.type.includes('wav') ? 'clip.wav' : blob.type.includes('webm') ? 'clip.webm' : 'clip.m4a');
   fd.append('return', 'apple_music,spotify');

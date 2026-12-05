@@ -7,14 +7,14 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
   lang: (navigator.language || 'ru').startsWith('ru') || (navigator.language || '').startsWith('uk') ? 'ru' : 'en',
-  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, audioFx: false, resume: true, bottomAdj: 0, v: 2,
+  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, audioFx: false, resume: true, bottomAdj: 0, v: 3,
   eqOn: false, eq: P.PRESETS.flat.slice(), eqPreset: 'flat',
-  autoLyrics: true, whisper: 'Xenova/whisper-base', aiLang: (navigator.language || 'ru').startsWith('en') ? 'english' : 'russian',
+  autoLyrics: true, whisper: 'Xenova/whisper-base', aiLang: 'auto',
   sortKey: 'addedAt', sortDir: 'desc', shuffle: false, repeat: 'all',
 };
 const S = {
@@ -36,6 +36,11 @@ if (localStorage.getItem('vibra.settings') && (JSON.parse(localStorage.getItem('
   S.set.audioFx = false; S.set.eqOn = false;
   if (S.set.repeat === 'off') S.set.repeat = 'all';
   S.set.v = 2;
+  localStorage.setItem('vibra.settings', JSON.stringify(S.set));
+}
+if (localStorage.getItem('vibra.settings') && (JSON.parse(localStorage.getItem('vibra.settings')).v || 1) < 3) {
+  // v3: the AI picks the lyrics language by itself
+  S.set.aiLang = 'auto'; S.set.v = 3;
   localStorage.setItem('vibra.settings', JSON.stringify(S.set));
 }
 const saveSet = () => localStorage.setItem('vibra.settings', JSON.stringify(S.set));
@@ -262,7 +267,7 @@ function pickBest(list, t) {
 }
 
 // ---------------- sorting / lists ----------------
-const AI_LANGS = [['russian', 'Русский'], ['english', 'English'], ['ukrainian', 'Українська'], ['belarusian', 'Беларуская'], ['kazakh', 'Қазақша'], ['uzbek', 'Oʻzbek'], ['german', 'Deutsch'], ['spanish', 'Español'], ['french', 'Français'], ['italian', 'Italiano'], ['portuguese', 'Português'], ['turkish', 'Türkçe'], ['polish', 'Polski'], ['japanese', '日本語'], ['korean', '한국어'], ['chinese', '中文'], ['arabic', 'العربية']];
+const AI_LANGS = [['auto', '✨ Авто / Auto'], ['russian', 'Русский'], ['english', 'English'], ['ukrainian', 'Українська'], ['belarusian', 'Беларуская'], ['kazakh', 'Қазақша'], ['uzbek', 'Oʻzbek'], ['german', 'Deutsch'], ['spanish', 'Español'], ['french', 'Français'], ['italian', 'Italiano'], ['portuguese', 'Português'], ['turkish', 'Türkçe'], ['polish', 'Polski'], ['japanese', '日本語'], ['korean', '한국어'], ['chinese', '中文'], ['arabic', 'العربية']];
 const SORT_KEYS = ['title', 'fileName', 'addedAt', 'artist', 'album', 'duration', 'size', 'lastPlayed', 'playCount'];
 const TEXT_KEYS = ['title', 'fileName', 'artist', 'album'];
 function sortTracks(list, key, dir) {
@@ -543,7 +548,7 @@ function importView() {
     <h3>${icon('link')} ${T('imp_link')}</h3><p>${T('imp_linkSub')}</p>
     <div style="display:flex;gap:8px;margin-bottom:10px"><input class="tinput" id="tkurl" placeholder="${T('linkPh')}" inputmode="url" autocomplete="off"><button class="btn" data-a="pasteTk">${T('paste')}</button></div>
     <button class="btn primary block" data-a="linkGo">${icon('wave')} ${T('extract')}</button>
-    <div class="muted" style="font-size:12.5px;margin-top:8px">${icon('tiktok')} TikTok · ${icon('video')} YouTube · Instagram${S.set.cobalt ? ' ✓' : ` — ${T('needServer')}`} · mp3/m4a</div>
+    <div class="muted" style="font-size:12.5px;margin-top:8px">${icon('tiktok')} TikTok · ${icon('video')} YouTube · Instagram · SoundCloud · VK · X · mp3</div>
   </div>
   <div class="card">
     <h3>${icon('mic')} ${T('podcasts')}</h3><p>${T('podcastsSub')}</p>
@@ -571,6 +576,7 @@ function saveHeard(r) {
 }
 function recErr(e) {
   if (e?.name === 'NotAllowedError') return T('micDenied');
+  if ((e?.code === 901 || e?.code === 902) && !S.set.auddToken) { setTimeout(() => keySheet(), 600); return T('recLimit'); }
   if (e?.code === 901 || e?.code === 902 || /limit|token/i.test(e?.message || '')) return T('recLimit');
   return T('recFail') + (e?.message ? ': ' + e.message : '');
 }
@@ -607,7 +613,7 @@ function keySheet(after) {
 }
 async function recMic() {
   if (recBusy) return;
-  if (!S.set.auddToken) { keySheet(); return; }
+
   if (!online()) { toast(T('offline')); return; }
   recBusy = true; tap('medium');
   const btn = () => $('#recbtn');
@@ -625,7 +631,7 @@ async function recMic() {
 }
 async function recTrack(id) {
   if (recBusy) return;
-  if (!S.set.auddToken) { keySheet(() => recTrack(id)); return; }
+
   if (!online()) { toast(T('offline')); return; }
   recBusy = true;
   const t = tr(id);
@@ -687,32 +693,31 @@ async function importLink(raw) {
   if (!/^https?:\/\//.test(url)) { toast(T('linkBad')); return; }
   if (!online()) { toast(T('offline')); return; }
   const I = await import('./importers.js');
-  if ((I.isYouTube(url) || I.isInstagram(url)) && !S.set.cobalt) { serverSheet(); return; }
   tap();
-  const tst = toast(T('tiktokFetching'), { progress: 0.15 });
-  const onStatus = s => tst.update(s === 'fetch' ? T('tiktokFetching') : T('tiktokDownloading'), s === 'fetch' ? 0.25 : 0.6);
+  const tst = toast(T('tiktokFetching'), { progress: 0.1 });
+  const onStatus = (s, p, got) => s === 'fetch' ? tst.update(T('tiktokFetching'), 0.15)
+    : tst.update(T('tiktokDownloading') + (got ? ' · ' + fmtSize(got) : ''), p == null ? 0.5 : 0.2 + p * 0.8);
   try {
     let item;
     if (I.isTikTok(url)) item = await I.fetchTikTok(url, onStatus);
-    else if (I.isYouTube(url) || I.isInstagram(url)) item = await I.fetchViaCobalt(S.set.cobalt, url, onStatus, S.set.cobaltKey);
-    else item = await I.fetchUrl(url);
+    else if (I.isYouTube(url)) item = await I.fetchYouTube(url, onStatus);
+    else if (I.isInstagram(url)) item = await I.fetchViaCobalt(url, onStatus);
+    else { try { item = await I.fetchUrl(url); } catch { item = await I.fetchViaCobalt(url, onStatus); } }
     await addItems([item]);
     const inp = $('#tkurl'); if (inp) inp.value = '';
     tst.close(`✓ ${item.track.title}`); tap('heavy');
   } catch (e) {
     console.warn(e);
-    const why = e.step === 'api' ? T('errApi') : e.step === 'download' ? T('errDownload') : e.step === 'server' ? T('needServer') : (e.message || '');
-    tst.close(`${T('importFail')}: ${why}${e.message && e.step ? ` (${e.message})` : ''}`, 6000);
+    const why = e.step === 'content' ? T('errContent') : e.step === 'download' ? T('errDownload') : T('errApi');
+    tst.close(`${T('importFail')}: ${why}${e.message ? ` (${e.message})` : ''}`, 6000);
   }
 }
 function serverSheet() {
-  openSheet(`<h3>YouTube · Instagram</h3>
+  openSheet(`<h3>${T('ownServer')}</h3>
     <p class="muted" style="font-size:14px">${T('serverText')}</p>
-    <div class="card" style="font-size:14px"><b>${T('serverWorkaround')}</b><br>${T('serverWorkaroundText')}</div>
     <label class="field"><span>${T('serverUrl')}</span><input id="cburl" placeholder="https://cobalt.example.com" value="${esc(S.set.cobalt || '')}" inputmode="url" autocomplete="off"></label>
-    <label class="field"><span>${T('serverKey')}</span><input id="cbkey" value="${esc(S.set.cobaltKey || '')}" autocomplete="off"></label>
     <button class="btn primary block" id="cbsave">${T('save')}</button>`, (sh, close) => {
-    $('#cbsave', sh).onclick = () => { S.set.cobalt = $('#cburl', sh).value.trim(); S.set.cobaltKey = $('#cbkey', sh).value.trim(); saveSet(); close(); render(); };
+    $('#cbsave', sh).onclick = () => { S.set.cobalt = $('#cburl', sh).value.trim(); saveSet(); close(); render(); };
   });
 }
 
@@ -763,7 +768,7 @@ function settingsView() {
   <div class="sec">${T('servicesSec')}</div>
   <div class="group">
     <label class="cell col"><div class="row"><span class="ico">${icon('shazam')}</span><span class="lbl">${T('auddKey')}<div class="muted sub">${T('auddKeySub')}</div></span></div><input class="tinput" data-set="auddToken" value="${esc(st.auddToken || '')}" placeholder="API token" autocomplete="off"></label>
-    <button class="cell" data-a="serverSheet"><span class="ico">${icon('video')}</span><span class="lbl">YouTube · Instagram<div class="muted sub">${st.cobalt ? esc(st.cobalt) : T('needServer')}</div></span>${icon('right', 'chev')}</button>
+    <button class="cell" data-a="serverSheet"><span class="ico">${icon('video')}</span><span class="lbl">${T('ownServer')}<div class="muted sub">${st.cobalt ? esc(st.cobalt) : T('ownServerSub')}</div></span>${icon('right', 'chev')}</button>
     <label class="cell"><span class="ico">${icon('ai')}</span><span class="lbl">${T('whisperModel')}</span>${sel('whisper', [['Xenova/whisper-tiny', T('wm_tiny')], ['Xenova/whisper-base', T('wm_base')], ['Xenova/whisper-small', T('wm_small')]])}</label>
   </div>
   <div class="sec">${T('storage')}</div>
@@ -1099,7 +1104,7 @@ async function aiLyrics(id) {
     const blob = await db.blob(id);
     const res = await transcribe(blob, {
       model: S.set.whisper, language: S.set.aiLang,
-      onStatus: (s, p) => tst.update(s === 'model' ? T('aiLoading') : s === 'decode' ? T('aiDecoding') : T('aiRunning'), s === 'model' ? p : s === 'decode' ? 1 : null),
+      onStatus: (s, p) => tst.update(s === 'model' ? T('aiLoading') : s === 'decode' ? T('aiDecoding') : s === 'detect' ? T('aiDetect') : T('aiRunning') + (p ? ` · ${p.toUpperCase()}` : ''), s === 'model' ? p : s === 'decode' ? 1 : null),
     });
     if (!res.text) throw new Error('empty');
     t.lyrics = res.lrc || res.text;
