@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -62,7 +62,7 @@ function coverUrl(t) {
 function gradFor(id) { const h = hashHue(id || 'x'); return `linear-gradient(135deg,hsl(${h} 70% 48%),hsl(${(h + 55) % 360} 75% 34%))`; }
 function coverHTML(t, cls = '') {
   const u = coverUrl(t);
-  if (u) return `<div class="cov ${cls}"><img src="${u}" alt="" loading="lazy" decoding="async"></div>`;
+  if (u) return `<div class="cov ${cls}" style="background:${gradFor(t?.id)}">${icon('music')}<img src="${u}" alt="" decoding="async" onerror="this.remove()"></div>`;
   return `<div class="cov ${cls}" style="background:${gradFor(t?.id)}">${icon('music')}</div>`;
 }
 
@@ -104,8 +104,8 @@ function openSheet(html, mount) {
   // swipe down on grab to close
   let y0 = null;
   sh.addEventListener('touchstart', e => { if (sh.scrollTop <= 0) y0 = e.touches[0].clientY; }, { passive: true });
-  sh.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0; if (dy > 0) sh.style.transform = `translateY(${dy}px)`; }, { passive: true });
-  sh.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 110) close(); else sh.style.transform = ''; });
+  sh.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0 - 14; if (dy > 0) { sh.style.transition = 'none'; sh.style.transform = `translateY(${dy}px)`; } }, { passive: true });
+  sh.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 124) close(); else { sh.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1)'; sh.style.transform = ''; } });
   mount?.(sh, close);
   return close;
 }
@@ -844,13 +844,13 @@ function renderSelBar() {
 }
 
 let lyr = null, lyrIdx = -1, lyrTouch = 0;
-function renderFull() {
+function renderFull(swap) {
   const t = tr(P.state.current);
   if (!t) { closeFull(); return; }
   const u = coverUrl(t);
   const st = P.state;
   const lyricsMode = S.fullMode === 'lyrics';
-  $('#full').innerHTML = `<div class="full ${st.playing ? '' : 'paused'}">
+  $('#full').innerHTML = `<div class="full ${st.playing ? '' : 'paused'} ${swap ? 'swap ' + swap : ''}">
     ${u ? `<div class="bgblur" style="background-image:url(${u})"></div>` : `<div class="bgblur" style="background:${gradFor(t.id)}"></div>`}
     <div class="top"><button class="ibtn plain" data-a="closeFull">${icon('down')}</button>
       <div style="font-size:12px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;opacity:.75">${T('nowPlaying')}</div>
@@ -858,7 +858,7 @@ function renderFull() {
     <div class="stage" id="stage">${lyricsMode ? lyricsHTML(t) : coverHTML(t, 'bigcov')}</div>
     <div class="meta"><div class="tinfo"><div class="tt">${esc(t.title)}</div><div class="ts">${esc(artistOf(t))}${t.album ? ' — ' + esc(t.album) : ''}</div></div>
       <button class="ibtn" data-a="favCur">${icon(t.favorite ? 'heartf' : 'heart')}</button></div>
-    <input type="range" id="seek" min="0" max="${t.duration || P.el.duration || 0}" step="0.1" value="0">
+    <input type="range" id="seek" min="0" max="${P.duration() || t.duration || 0}" step="0.1" value="0">
     <div class="times"><span id="tcur">0:00</span><span class="muted" id="tplays">${T('playsN', t.playCount || 0)}</span><span id="tleft">-0:00</span></div>
     <div class="ctrls">
       <button class="ibtn small ${st.shuffle ? 'on' : ''}" data-a="shuffle">${icon('shuffle')}</button>
@@ -887,8 +887,8 @@ function renderFull() {
   const full = $('.full');
   let y0 = null;
   full.addEventListener('touchstart', e => { if (e.target.closest('input,.lyrics')) return; y0 = e.touches[0].clientY; }, { passive: true });
-  full.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0; if (dy > 0) full.style.transform = `translateY(${dy}px)`; }, { passive: true });
-  full.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 130) closeFull(); else full.style.transform = ''; });
+  full.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0 - 14; if (dy > 0) { full.style.animation = 'none'; full.style.transition = 'none'; full.style.transform = `translateY(${dy}px)`; } }, { passive: true });
+  full.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 144) closeFull(); else { full.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1)'; full.style.transform = ''; } });
   updateTime();
 }
 function lyricsHTML(t) {
@@ -904,7 +904,7 @@ function lyricsHTML(t) {
     </div></div>`;
 }
 function updateTime() {
-  const a = P.el, d = a.duration || tr(P.state.current)?.duration || 0, c = a.currentTime || 0;
+  const a = P.el, d = P.duration() || 0, c = Math.min(a.currentTime || 0, d || Infinity);
   const bar = $('#minibar'); if (bar) bar.style.width = (d ? c / d * 100 : 0) + '%';
   if (!S.full) return;
   const seek = $('#seek');
@@ -1534,7 +1534,7 @@ let lastCur = null;
 P.subscribe(kind => {
   saveNow(kind !== 'time');
   if (kind === 'time') { updateTime(); return; }
-  if (P.state.current !== lastCur) { lastCur = P.state.current; if (S.full) renderFull(); }
+  if (P.state.current !== lastCur) { const pi = P.state.queue.indexOf(lastCur); lastCur = P.state.current; if (S.full) renderFull(pi > P.state.index && !(P.state.index === 0 && pi === P.state.queue.length - 1) ? 'prev' : 'next'); }
   else if (S.full) {
     const f = $('.full');
     if (f) {
@@ -1592,7 +1592,7 @@ async function boot() {
   if (location.hash.startsWith('#send')) { registerSW(() => !sendBusy); renderSendPage(); return; }
   await loadAll();
   P.init({
-    getTrack: tr, onPlayed, coverUrl,
+    getTrack: tr, onPlayed, coverUrl, onMeta: t => saveTrack(t),
     config: { audioFx: S.set.audioFx, fadeIn: S.set.fadeIn, fadeSec: S.set.fadeSec, eqOn: S.set.eqOn, eq: S.set.eq },
     shuffle: S.set.shuffle, repeat: S.set.repeat,
   });

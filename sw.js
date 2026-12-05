@@ -1,5 +1,5 @@
 // Vibra service worker: app works fully offline after the first visit.
-const VERSION = 'vibra-v1.4.0';
+const VERSION = 'vibra-v1.5.0';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/util.js', 'js/db.js', 'js/i18n.js', 'js/player.js', 'js/haptics.js',

@@ -330,3 +330,18 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px;
 .selwrap svg.i { width: 16px; height: 16px; }
 .cell .chev { flex: none; }
 .chip { flex: none; }
+
+/* instant taps (no double-tap-zoom wait) */
+html, button, a, input, label { touch-action: manipulation; }
+/* cover image sits over its gradient placeholder; a broken image just disappears */
+.cov { position: relative; }
+.cov > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+/* track change in the full player: the cover and title slide in, the player itself stays */
+.full.swap { animation: none; }
+.full.swap .bigcov, .full.swap .tinfo, .full.swap .bgblur { animation: swapN .45s cubic-bezier(.2,.9,.3,1); }
+.full.swap.prev .bigcov, .full.swap.prev .tinfo { animation-name: swapP; }
+.full.swap .bgblur { animation-name: fadeIn; animation-duration: .6s; }
+@keyframes swapN { from { opacity: 0; transform: translateX(28%) scale(.9); } to { opacity: 1; transform: none; } }
+@keyframes swapP { from { opacity: 0; transform: translateX(-28%) scale(.9); } to { opacity: 1; transform: none; } }
+@keyframes fadeIn { from { opacity: 0; } }
+.full.swap.paused .bigcov { animation: none; }

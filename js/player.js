@@ -1,4 +1,5 @@
 import { db } from './db.js';
+import { mp3Fix } from './meta.js';
 
 export const BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const PRESETS = {
@@ -24,15 +25,19 @@ export function setRecording(on) {
   try { if (navigator.audioSession) navigator.audioSession.type = on ? 'play-and-record' : 'playback'; } catch {}
 }
 
-const audio = new Audio();
-audio.preload = 'auto';
-audio.setAttribute('playsinline', '');
-audio.crossOrigin = 'anonymous';
+// Two <audio> elements: the next track starts on the other one while the current fades out (crossfade).
+const mk = () => { const a = new Audio(); a.preload = 'auto'; a.setAttribute('playsinline', ''); a.crossOrigin = 'anonymous'; return a; };
+const els = [mk(), mk()];
+let audio = els[0];
+export let el = audio;
+const setActive = a => { audio = a; el = a; };
 
-let ctx = null, srcNode = null, filters = [], gainNode = null;
+let ctx = null, filters = [], gainNode = null;
+const gains = new Map(); // element → its own GainNode (fades), both feed the shared EQ
 let cfg = { audioFx: true, fadeIn: true, fadeSec: 1.5, eqOn: false, eq: PRESETS.flat.slice() };
 let getTrack = () => null;
 let onPlayed = () => {};
+let onMeta = () => {};
 let coverUrl = () => null;
 const subs = new Set();
 
@@ -46,20 +51,19 @@ export const state = {
   get current() { return this.queue[this.index] || null; },
 };
 
-let objUrl = null;
+const objUrls = new Map();
 let listened = 0, lastT = 0;
 
 function emit(kind = 'state') { subs.forEach(f => f(kind)); }
 export function subscribe(f) { subs.add(f); return () => subs.delete(f); }
 export function init(opts) {
-  getTrack = opts.getTrack; onPlayed = opts.onPlayed; coverUrl = opts.coverUrl;
+  getTrack = opts.getTrack; onPlayed = opts.onPlayed; coverUrl = opts.coverUrl; onMeta = opts.onMeta || onMeta;
   Object.assign(cfg, opts.config || {});
   state.shuffle = !!opts.shuffle; state.repeat = opts.repeat || 'off';
 }
 export function configure(c) { Object.assign(cfg, c); applyEq(); if (state.playing) ensureGraph(); }
-export const el = audio;
 
-// The Web Audio graph (EQ + gain) is needed for EQ and for smooth fades: iOS ignores <audio>.volume.
+// The Web Audio graph (EQ + gains) is needed for EQ and for smooth fades: iOS ignores <audio>.volume.
 const wantGraph = () => cfg.audioFx || cfg.fadeIn || cfg.eqOn;
 function ensureGraph() {
   if (ctx || !wantGraph()) return;
@@ -67,16 +71,21 @@ function ensureGraph() {
   if (!AC) return;
   try {
     ctx = new AC();
-    srcNode = ctx.createMediaElementSource(audio);
-    let node = srcNode;
     filters = BANDS.map((f, i) => {
       const b = ctx.createBiquadFilter();
       b.type = i === 0 ? 'lowshelf' : i === BANDS.length - 1 ? 'highshelf' : 'peaking';
       b.frequency.value = f; b.Q.value = 1.1; b.gain.value = 0;
-      node.connect(b); node = b; return b;
+      return b;
     });
+    filters.reduce((a, b) => (a.connect(b), b));
     gainNode = ctx.createGain();
-    node.connect(gainNode); gainNode.connect(ctx.destination);
+    filters[filters.length - 1].connect(gainNode); gainNode.connect(ctx.destination);
+    for (const e of els) {
+      const g = ctx.createGain();
+      g.gain.value = e === audio ? 1 : 0;
+      ctx.createMediaElementSource(e).connect(g); g.connect(filters[0]);
+      gains.set(e, g);
+    }
     applyEq();
     // iOS may suspend/interrupt the context (calls, other apps): resume when we should be playing
     ctx.onstatechange = () => { if (ctx.state !== 'running' && state.playing) ctx.resume().catch(() => {}); };
@@ -103,10 +112,13 @@ export function unlock() {
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   if (unlocked) return;
   unlocked = true;
-  if (audio.src) return;
-  const u = silentWav();
-  audio.src = u;
-  audio.play().then(() => { if (audio.src === u) { audio.pause(); } }).catch(() => { unlocked = false; });
+  // iOS lets an element play without a tap later only if it played once inside a tap: unlock both
+  for (const e of els) {
+    if (e.src && e === audio) continue;
+    const u = silentWav();
+    e.src = u;
+    e.play().then(() => { if (e.src === u) e.pause(); }).catch(() => { unlocked = false; });
+  }
 }
 
 function commitListen() {
@@ -119,85 +131,146 @@ function commitListen() {
   listened = 0;
 }
 
-async function load(i, autoplay = true) {
-  if (autoplay && state.playing && !audio.paused && cfg.fadeIn && !endFading) await fadeOut(0.35);
+// The true length: a broken MP3 header can make the browser think the song is twice as long.
+const trueDur = () => {
+  const d = audio.duration, t = getTrack(state.current);
+  const r = t?.realDur;
+  if (r && (!isFinite(d) || !d || Math.abs(d - r) > r * 0.04)) return r;
+  return isFinite(d) && d ? d : (t?.duration || 0);
+};
+export const duration = trueDur;
+
+async function fixMp3(id, blob) {
+  const t = getTrack(id);
+  if (!t || t.mp3chk || !/mpeg|mp3/.test(blob.type || t.type || '')) return blob;
+  try {
+    const f = await mp3Fix(blob);
+    t.mp3chk = 1;
+    if (f) {
+      t.realDur = f.dur; t.duration = Math.round(f.dur);
+      if (f.cut) { blob = new Blob([blob.slice(0, f.cut[0]), blob.slice(f.cut[0] + f.cut[1])], { type: 'audio/mpeg' }); db.put('audio', { id, blob }).catch(() => {}); }
+    }
+    onMeta(t);
+  } catch {}
+  return blob;
+}
+
+let loadTok = 0;
+// xf: crossfade seconds (0 = plain switch)
+async function load(i, autoplay = true, xf = 0) {
+  const tok = ++loadTok;
   endFading = false;
   commitListen();
+  const wasPlaying = state.playing && !audio.paused;
   state.index = i;
   const id = state.current;
   if (!id) { stop(); return; }
-  const blob = (pre && pre.id === id) ? await pre.p : await db.blob(id);
+  emit(); // the screen changes at once, the sound follows
+  let blob = (pre && pre.id === id) ? await pre.p : await db.blob(id);
   pre = null;
+  if (tok !== loadTok) return;
   if (!blob) { console.warn('missing audio', id); return next(true); }
-  if (objUrl) URL.revokeObjectURL(objUrl);
-  objUrl = URL.createObjectURL(blob);
-  audio.src = objUrl;
+  blob = await fixMp3(id, blob);
+  if (tok !== loadTok) return;
+  const old = audio;
+  const cross = autoplay && wasPlaying && xf > 0 && (ctx || !isIOS);
+  const nx = cross ? els.find(e => e !== old) : old;
+  if (!cross && old !== nx) old.pause();
+  if (!cross && wasPlaying && cfg.fadeIn) { fadeTo(0, 0.06, old); await sleep(60); if (tok !== loadTok) return; }
+  if (cross) els.forEach(e => { if (e !== old && e !== nx) e.pause(); });
+  const prevUrl = objUrls.get(nx);
+  const url = URL.createObjectURL(blob);
+  objUrls.set(nx, url);
+  nx.src = url;
+  if (prevUrl) URL.revokeObjectURL(prevUrl);
+  setActive(nx);
   lastT = 0;
   updateSession();
   emit();
-  if (autoplay) await play(false);
+  if (!autoplay) return;
+  if (!cross) return play(false);
+  ++fadeToken;
+  fadeTo(0, 0, nx);
+  try { await nx.play(); } catch (e) { console.warn(e); old.pause(); return play(false); }
+  if (tok !== loadTok) return;
+  fadeTo(1, xf, nx); fadeTo(0, xf, old);
+  setTimeout(() => { if (old !== audio) old.pause(); }, xf * 1000 + 100);
+  state.playing = true; emit();
 }
 
-// fades: resume/start fade in, pause fades out, track end fades out, switching fades quickly
-let fadeToken = 0, endFading = false, pre = null;
+// fades: resume/start fade in, pause fades out, songs crossfade into each other
+let fadeToken = 0, endFading = false, pre = null, seekTok = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const nextIndex = () => state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
 // load the next track's audio ahead of time so the transition has no gap
 function prefetchNext() {
-  const i = state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
-  const id = state.queue[i];
+  const id = state.queue[nextIndex()];
   if (id && id !== state.current && (!pre || pre.id !== id)) pre = { id, p: db.blob(id) };
 }
 const fadeSec = () => Math.max(0.2, +cfg.fadeSec || 1.5);
+const xfadeSec = () => Math.min(8, Math.max(1.5, fadeSec() * 2));
 export async function play(fade = true) {
   if (!state.current) return;
   ensureGraph();
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   const token = ++fadeToken;
   const smooth = cfg.fadeIn;
+  els.forEach(e => { if (e !== audio) { e.pause(); fadeTo(0, 0, e); } });
   if (smooth) fadeTo(0, 0); else fadeTo(1, 0);
-  try { await audio.play(); } catch (e) { console.warn(e); state.playing = false; emit(); return; }
-  if (token !== fadeToken) { if (!audio.paused && !state.playing) { state.playing = true; emit(); } return; }
-  // resume after a pause: the full fade; a new track: a softer, shorter one
-  if (smooth) fadeTo(1, fade && audio.currentTime > 0.5 ? fadeSec() : Math.min(0.8, fadeSec()));
   state.playing = true; emit();
+  try { await audio.play(); } catch (e) { console.warn(e); state.playing = false; emit(); return; }
+  if (token !== fadeToken) return;
+  // resume after a pause: the full fade; a new track: a short one
+  if (smooth) fadeTo(1, fade && audio.currentTime > 0.5 ? fadeSec() : Math.min(0.5, fadeSec()));
 }
-function fadeTo(v, sec) {
-  if (gainNode && ctx) {
-    const g = gainNode.gain, now = ctx.currentTime;
+function fadeTo(v, sec, a = audio) {
+  const gn = gains.get(a);
+  if (gn && ctx) {
+    const g = gn.gain, now = ctx.currentTime;
+    const cur = g.value;
     g.cancelScheduledValues(now);
-    g.setValueAtTime(Math.max(g.value, 0.0001), now);
+    g.setValueAtTime(Math.max(cur, 0.0001), now);
     if (sec > 0) g.linearRampToValueAtTime(Math.max(v, 0.0001), now + sec);
     else g.setValueAtTime(Math.max(v, 0.0001), now);
   } else {
     // desktop / Android without the graph (iOS ignores element volume)
-    clearInterval(fadeTo.t);
-    if (!sec) { try { audio.volume = v; } catch {} return; }
-    const start = audio.volume, t0 = performance.now();
-    fadeTo.t = setInterval(() => {
+    clearInterval(a._ft);
+    if (!sec) { try { a.volume = v; } catch {} return; }
+    const start = a.volume, t0 = performance.now();
+    a._ft = setInterval(() => {
       const k = Math.min(1, (performance.now() - t0) / (sec * 1000));
-      try { audio.volume = start + (v - start) * k; } catch {}
-      if (k >= 1) clearInterval(fadeTo.t);
-    }, 40);
+      try { a.volume = start + (v - start) * k; } catch {}
+      if (k >= 1) clearInterval(a._ft);
+    }, 30);
   }
-}
-function fadeOut(sec) {
-  fadeTo(0, sec);
-  return new Promise(r => setTimeout(r, sec * 1000 + 30));
 }
 export async function pause() {
   const token = ++fadeToken;
   const wasPlaying = !audio.paused;
   state.playing = false; emit();
   if (wasPlaying && cfg.fadeIn) {
-    await fadeOut(Math.min(1.2, fadeSec()));
+    fadeTo(0, Math.min(1.2, fadeSec()));
+    await sleep(Math.min(1.2, fadeSec()) * 1000 + 30);
     if (token !== fadeToken) return; // play was pressed during the fade
   }
-  audio.pause();
+  els.forEach(e => e.pause());
 }
 export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
-export function stop() { ++fadeToken; audio.pause(); state.playing = false; emit(); }
+export function stop() { ++fadeToken; els.forEach(e => e.pause()); state.playing = false; emit(); }
+// Seek: mute at once, jump, fade back in when the new spot is ready (no stutter, no old sound).
 export function seek(t) {
+  const tk = ++seekTok;
+  const live = state.playing && !audio.paused;
+  if (live) {
+    fadeTo(0, 0);
+    const a = audio;
+    const back = () => { if (tk === seekTok && a === audio && state.playing) fadeTo(1, cfg.fadeIn ? 0.18 : 0.04); };
+    a.addEventListener('seeked', back, { once: true });
+    setTimeout(back, 700);
+  }
+  endFading = false;
   audio.currentTime = t; lastT = t;
-  if (endFading && audio.duration - t > 3) { endFading = false; if (state.playing) fadeTo(1, 0.2); }
   emit('time');
 }
 
@@ -211,23 +284,25 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
     ids = first.concat(ids); start = 0;
   }
   state.queue = ids;
-  return load(start);
+  return load(start, true, quickX());
 }
-export function next(auto = false) {
+export function next(auto = false, xf) {
   if (!state.queue.length) return;
   if (auto && state.repeat === 'one') { endFading = false; audio.currentTime = 0; return play(false); }
+  if (xf === undefined) xf = cfg.fadeIn && state.playing ? 0.45 : 0;
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;
     else { commitListen(); stop(); audio.currentTime = 0; return; }
   }
-  return load(i);
+  return load(i, true, xf);
 }
+const quickX = () => (cfg.fadeIn && state.playing ? 0.45 : 0);
 export function prev() {
   if (audio.currentTime > 3 || state.index <= 0) { seek(0); if (!state.playing) play(false); return; }
-  return load(state.index - 1);
+  return load(state.index - 1, true, quickX());
 }
-export function jump(i) { return load(i); }
+export function jump(i) { return load(i, true, quickX()); }
 // Restore the last queue/position after the app was closed (paused, no autoplay).
 export async function restore(queue, index, t) {
   const q = queue.filter(id => getTrack(id));
@@ -278,7 +353,7 @@ export function forget(id) {
   // track was deleted from library
   const i = state.queue.indexOf(id);
   if (i < 0) return;
-  if (i === state.index) { stop(); state.queue.splice(i, 1); state.index = Math.min(i, state.queue.length - 1); if (state.index >= 0) load(state.index, false); else { audio.removeAttribute('src'); emit(); } }
+  if (i === state.index) { stop(); state.queue.splice(i, 1); state.index = Math.min(i, state.queue.length - 1); if (state.index >= 0) load(state.index, false); else { emit(); } }
   else { state.queue.splice(i, 1); if (i < state.index) state.index--; emit(); }
   state.original = state.original.filter(x => x !== id);
 }
@@ -308,23 +383,31 @@ if ('mediaSession' in navigator) {
   h('seekforward', e => seek(Math.min(audio.duration || 0, audio.currentTime + (e.seekOffset || 10))));
 }
 
-audio.addEventListener('timeupdate', () => {
+// listeners on both elements, acting only for the current one
+const on = (ev, f) => els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); }));
+on('timeupdate', () => {
   const t = audio.currentTime, d = t - lastT;
   if (d > 0 && d < 2.5 && !audio.paused) listened += d;
   lastT = t;
   emit('time');
-  if (cfg.fadeIn && state.playing && !endFading && audio.duration && isFinite(audio.duration) && audio.duration > 8) {
-    const left = audio.duration - t;
-    if (left > 0 && left <= Math.min(fadeSec(), 3)) { endFading = true; fadeTo(0, left); }
+  const dur = trueDur();
+  if (!state.playing || !dur || dur < 8) return;
+  const left = dur - t;
+  if (left < 15) prefetchNext();
+  const ni = nextIndex();
+  if (cfg.fadeIn && !endFading && left > 0) {
+    if (ni >= 0 && state.repeat !== 'one' && left <= xfadeSec()) { endFading = true; next(true, Math.max(0.6, left)); return; }
+    if (left <= Math.min(fadeSec(), 3)) { endFading = true; fadeTo(0, left); }
   }
-  if (state.playing && audio.duration && audio.duration - t < 12) prefetchNext();
-  if ('mediaSession' in navigator && audio.duration && isFinite(audio.duration)) {
-    try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(t, audio.duration), playbackRate: 1 }); } catch {}
+  // the browser thinks the file is longer than the sound in it: end on time
+  if (left <= 0.05 && audio.duration > dur * 1.04) { endFading = false; next(true); }
+  if ('mediaSession' in navigator) {
+    try { navigator.mediaSession.setPositionState({ duration: dur, position: Math.min(t, dur), playbackRate: 1 }); } catch {}
   }
 });
-audio.addEventListener('ended', () => { if (state.current) next(true); });
-audio.addEventListener('pause', () => { if (state.current && state.playing && !audio.ended) { state.playing = false; emit(); } });
-audio.addEventListener('play', () => { if (state.current && !state.playing) { state.playing = true; emit(); } });
-audio.addEventListener('error', () => { console.warn('audio error', audio.error); });
+on('ended', () => { if (state.current) next(true, 0); });
+on('pause', () => { if (state.current && state.playing && !audio.ended && !endFading) { state.playing = false; emit(); } });
+on('play', () => { if (state.current && !state.playing) { state.playing = true; emit(); } });
+on('error', () => { console.warn('audio error', audio.error); });
 window.addEventListener('pagehide', commitListen);
-export const level = () => (gainNode ? gainNode.gain.value : audio.volume);
+export const level = () => (gains.get(audio) ? gains.get(audio).gain.value : audio.volume);

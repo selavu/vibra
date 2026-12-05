@@ -241,3 +241,40 @@ export async function squareImage(blob, size = 600) {
     return await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
   } catch { return blob; }
 }
+
+// Scan MP3 frames: the real length, and the Xing/Info header frame if its frame count is wrong
+// (some converters write a header that doubles the length; Safari then shows and seeks wrong).
+export async function mp3Fix(blob) {
+  const u = new Uint8Array(await blob.arrayBuffer()), n = u.length;
+  let p = 0;
+  if (u[0] === 0x49 && u[1] === 0x44 && u[2] === 0x33) p = 10 + (((u[6] & 127) << 21) | ((u[7] & 127) << 14) | ((u[8] & 127) << 7) | (u[9] & 127)) + (u[5] & 0x10 ? 10 : 0);
+  const B1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], B2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  const SR = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+  let samples = 0, rate = 0, first = -1, firstLen = 0, frames = 0, spf1 = 0;
+  while (p + 4 <= n) {
+    if (u[p] !== 0xFF || (u[p + 1] & 0xE0) !== 0xE0) { p++; continue; }
+    const ver = (u[p + 1] >> 3) & 3, lay = (u[p + 1] >> 1) & 3, bi = u[p + 2] >> 4, si = (u[p + 2] >> 2) & 3, pad = (u[p + 2] >> 1) & 1;
+    if (ver === 1 || lay !== 1 || bi === 0 || bi === 15 || si === 3) { p++; continue; }
+    const sr = SR[ver][si], br = (ver === 3 ? B1 : B2)[bi] * 1000, spf = ver === 3 ? 1152 : 576;
+    const len = Math.floor((ver === 3 ? 144 : 72) * br / sr) + pad;
+    if (p + len > n + 4) break;
+    if (first < 0) { first = p; firstLen = len; spf1 = spf; }
+    frames++; samples += spf; rate = sr; p += len;
+  }
+  if (!rate || frames < 10) return null;
+  const head = u.subarray(first, first + firstLen);
+  let x = -1;
+  for (let i = 0; i < head.length - 12; i++) {
+    const c = String.fromCharCode(head[i], head[i + 1], head[i + 2], head[i + 3]);
+    if (c === 'Xing' || c === 'Info' || c === 'VBRI') { x = i; break; }
+  }
+  if (x < 0) return { dur: samples / rate, cut: null };
+  const dur = (samples - spf1) / rate;
+  const tag = String.fromCharCode(head[x], head[x + 1], head[x + 2], head[x + 3]);
+  let told = 0;
+  const be = i => ((head[i] << 24) | (head[i + 1] << 16) | (head[i + 2] << 8) | head[i + 3]) >>> 0;
+  if (tag === 'VBRI') told = be(x + 14);
+  else if (be(x + 4) & 1) told = be(x + 8);
+  const bad = !told || Math.abs(told - (frames - 1)) > Math.max(5, frames * 0.02);
+  return { dur, cut: bad ? [first, firstLen] : null };
+}
