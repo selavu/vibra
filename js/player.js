@@ -63,8 +63,11 @@ export function init(opts) {
 }
 export function configure(c) { Object.assign(cfg, c); applyEq(); if (state.playing) ensureGraph(); }
 
-// The Web Audio graph (EQ + gains) is needed for EQ and for smooth fades: iOS ignores <audio>.volume.
-const wantGraph = () => cfg.audioFx || cfg.fadeIn || cfg.eqOn;
+// The Web Audio graph is only built for the EQ: on iPhone it delays pause, play and seeking (the sound
+// goes through an extra buffer), so without the EQ the <audio> element plays directly and reacts at once.
+const wantGraph = () => cfg.eqOn;
+// crossfades need volume control: the graph, or a browser whose <audio>.volume works (not iOS)
+const canFade = () => cfg.fadeIn && (!!ctx || !isIOS);
 function ensureGraph() {
   if (ctx || !wantGraph()) return;
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -182,10 +185,9 @@ async function load(i, autoplay = true, xf = 0) {
   blob = await fixMp3(id, blob);
   if (tok !== loadTok) return;
   const old = audio;
-  const cross = autoplay && wasPlaying && xf > 0 && (ctx || !isIOS);
+  const cross = autoplay && wasPlaying && xf > 0 && canFade();
   const nx = cross ? els.find(e => e !== old) : old;
   if (!cross && old !== nx) old.pause();
-  if (!cross && wasPlaying && cfg.fadeIn) { fadeTo(0, 0.06, old); await sleep(60); if (tok !== loadTok) return; }
   if (cross) els.forEach(e => { if (e !== old && e !== nx) e.pause(); });
   const prevUrl = objUrls.get(nx);
   const url = URL.createObjectURL(blob);
@@ -226,9 +228,8 @@ export async function play(fade = true) {
   ensureGraph();
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   const token = ++fadeToken;
-  const smooth = cfg.fadeIn;
   els.forEach(e => { if (e !== audio) { e.pause(); fadeTo(0, 0, e); } });
-  if (smooth) fadeTo(0, 0); else fadeTo(1, 0);
+  fadeTo(1, 0);
   // resume exactly where pause was pressed (iOS may move or reset the position of a paused element)
   const want = pausedAt;
   if (want != null && Math.abs(audio.currentTime - want) > 0.05) { try { audio.currentTime = want; } catch {} }
@@ -238,7 +239,7 @@ export async function play(fade = true) {
   if (token !== fadeToken) return;
   pausedAt = null;
   // resume after a pause: the full fade; a new track: a short one
-  if (smooth) fadeTo(1, fade && audio.currentTime > 0.5 ? fadeSec() : Math.min(0.5, fadeSec()));
+
 }
 function fadeTo(v, sec, a = audio) {
   const gn = gains.get(a);
@@ -265,13 +266,10 @@ export async function pause() {
   const token = ++fadeToken;
   const wasPlaying = !audio.paused;
   if (pausedAt == null) pausedAt = audio.currentTime;
-  state.playing = false; emit();
-  if (wasPlaying && cfg.fadeIn) {
-    fadeTo(0, Math.min(1.2, fadeSec()));
-    await sleep(Math.min(1.2, fadeSec()) * 1000 + 30);
-    if (token !== fadeToken) return; // play was pressed during the fade
-  }
+  // pause is instant: the sound stops on the tap
   els.forEach(e => e.pause());
+  state.playing = false; emit();
+  void token; void wasPlaying;
 }
 export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
 export function stop() { ++fadeToken; els.forEach(e => e.pause()); state.playing = false; emit(); }
@@ -304,7 +302,7 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
 export function next(auto = false, xf) {
   if (!state.queue.length) return;
   if (auto && state.repeat === 'one') { endFading = false; audio.currentTime = 0; return play(false); }
-  if (xf === undefined) xf = cfg.fadeIn && state.playing ? 0.45 : 0;
+  if (xf === undefined) xf = canFade() && state.playing ? 0.45 : 0;
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;
@@ -312,7 +310,7 @@ export function next(auto = false, xf) {
   }
   return load(i, true, xf);
 }
-const quickX = () => (cfg.fadeIn && state.playing ? 0.45 : 0);
+const quickX = () => (canFade() && state.playing ? 0.45 : 0);
 export function prev() {
   if (audio.currentTime > 3 || state.index <= 0) { seek(0); if (!state.playing) play(false); return; }
   return load(state.index - 1, true, quickX());
@@ -411,7 +409,7 @@ on('timeupdate', () => {
   const left = dur - t;
   if (left < 15) prefetchNext();
   const ni = nextIndex();
-  if (cfg.fadeIn && !endFading && left > 0) {
+  if (canFade() && !endFading && left > 0) {
     if (ni >= 0 && state.repeat !== 'one' && left <= xfadeSec()) { endFading = true; next(true, Math.max(0.6, left)); return; }
     if (left <= Math.min(fadeSec(), 3)) { endFading = true; fadeTo(0, left); }
   }
