@@ -242,39 +242,55 @@ export async function squareImage(blob, size = 600) {
   } catch { return blob; }
 }
 
-// Scan MP3 frames: the real length, and the Xing/Info header frame if its frame count is wrong
-// (some converters write a header that doubles the length; Safari then shows and seeks wrong).
+// Scan MP3 frames for the real length. Safari takes the length (and the time while playing) from the
+// Xing/Info header; some converters write a wrong one (the song shows twice as long), and a VBR file
+// without one makes the time jump on pause/seek. → { dur, blob } — blob only when the file was repaired:
+// CBR: the bad header frame is dropped; VBR: a correct header frame is put in its place.
 export async function mp3Fix(blob) {
   const u = new Uint8Array(await blob.arrayBuffer()), n = u.length;
   let p = 0;
   if (u[0] === 0x49 && u[1] === 0x44 && u[2] === 0x33) p = 10 + (((u[6] & 127) << 21) | ((u[7] & 127) << 14) | ((u[8] & 127) << 7) | (u[9] & 127)) + (u[5] & 0x10 ? 10 : 0);
   const B1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], B2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
   const SR = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
-  let samples = 0, rate = 0, first = -1, firstLen = 0, frames = 0, spf1 = 0;
+  const frames = []; // [pos, len, bitrateIndex]
+  let rate = 0, spf = 1152, ver0 = 3, mono = false;
   while (p + 4 <= n) {
     if (u[p] !== 0xFF || (u[p + 1] & 0xE0) !== 0xE0) { p++; continue; }
     const ver = (u[p + 1] >> 3) & 3, lay = (u[p + 1] >> 1) & 3, bi = u[p + 2] >> 4, si = (u[p + 2] >> 2) & 3, pad = (u[p + 2] >> 1) & 1;
     if (ver === 1 || lay !== 1 || bi === 0 || bi === 15 || si === 3) { p++; continue; }
-    const sr = SR[ver][si], br = (ver === 3 ? B1 : B2)[bi] * 1000, spf = ver === 3 ? 1152 : 576;
+    const sr = SR[ver][si], br = (ver === 3 ? B1 : B2)[bi] * 1000;
     const len = Math.floor((ver === 3 ? 144 : 72) * br / sr) + pad;
     if (p + len > n + 4) break;
-    if (first < 0) { first = p; firstLen = len; spf1 = spf; }
-    frames++; samples += spf; rate = sr; p += len;
+    // a real frame is followed by another frame (or the end): skips false syncs in junk data
+    if (p + len + 2 < n && !(u[p + len] === 0xFF && (u[p + len + 1] & 0xE0) === 0xE0) && frames.length < 3) { p++; continue; }
+    if (!frames.length) { rate = sr; spf = ver === 3 ? 1152 : 576; ver0 = ver; mono = (u[p + 3] >> 6) === 3; }
+    frames.push([p, len, bi]); p += len;
   }
-  if (!rate || frames < 10) return null;
-  const head = u.subarray(first, first + firstLen);
-  let x = -1;
-  for (let i = 0; i < head.length - 12; i++) {
-    const c = String.fromCharCode(head[i], head[i + 1], head[i + 2], head[i + 3]);
-    if (c === 'Xing' || c === 'Info' || c === 'VBRI') { x = i; break; }
-  }
-  if (x < 0) return { dur: samples / rate, cut: null };
-  const dur = (samples - spf1) / rate;
-  const tag = String.fromCharCode(head[x], head[x + 1], head[x + 2], head[x + 3]);
-  let told = 0;
-  const be = i => ((head[i] << 24) | (head[i + 1] << 16) | (head[i + 2] << 8) | head[i + 3]) >>> 0;
-  if (tag === 'VBRI') told = be(x + 14);
-  else if (be(x + 4) & 1) told = be(x + 8);
-  const bad = !told || Math.abs(told - (frames - 1)) > Math.max(5, frames * 0.02);
-  return { dur, cut: bad ? [first, firstLen] : null };
+  if (frames.length < 10) return null;
+  const [f0, l0] = frames[0];
+  const side = ver0 === 3 ? (mono ? 17 : 32) : (mono ? 9 : 17);
+  const tagAt = f0 + 4 + side;
+  const tag = String.fromCharCode(u[tagAt], u[tagAt + 1], u[tagAt + 2], u[tagAt + 3]);
+  const vbri = String.fromCharCode(u[f0 + 36], u[f0 + 37], u[f0 + 38], u[f0 + 39]) === 'VBRI';
+  const hasHead = tag === 'Xing' || tag === 'Info' || vbri;
+  const audio = hasHead ? frames.slice(1) : frames;
+  const dur = audio.length * spf / rate;
+  const be = i => ((u[i] << 24) | (u[i + 1] << 16) | (u[i + 2] << 8) | u[i + 3]) >>> 0;
+  const told = vbri ? be(f0 + 50) : hasHead && (be(tagAt + 4) & 1) ? be(tagAt + 8) : 0;
+  const cbr = audio.every(f => f[2] === audio[0][2]);
+  if (hasHead && Math.abs(told - audio.length) <= Math.max(3, audio.length * 0.01)) return { dur, blob: null };
+  if (!hasHead && cbr) return { dur, blob: null };
+  const type = 'audio/mpeg';
+  if (cbr) return { dur, blob: new Blob([blob.slice(0, f0), blob.slice(f0 + l0)], { type }) };
+  // VBR: write a fresh Xing frame (frame count + byte count) using the first audio frame's header
+  const a0 = audio[0][0];
+  let len = 0, hb = 0;
+  for (let b = 1; b < 15 && len < side + 4 + 16; b++) { hb = b; len = Math.floor((ver0 === 3 ? 144 : 72) * (ver0 === 3 ? B1 : B2)[b] * 1000 / rate); }
+  const x = new Uint8Array(len);
+  x[0] = u[a0]; x[1] = u[a0 + 1] | 1; x[2] = (hb << 4) | (u[a0 + 2] & 0x0C); x[3] = u[a0 + 3];
+  const bytes = n - a0 + len;
+  x.set([0x58, 0x69, 0x6E, 0x67, 0, 0, 0, 3], 4 + side);
+  const w = (o, v) => { x[o] = v >>> 24; x[o + 1] = (v >>> 16) & 255; x[o + 2] = (v >>> 8) & 255; x[o + 3] = v & 255; };
+  w(4 + side + 8, audio.length); w(4 + side + 12, bytes);
+  return { dur, blob: new Blob([blob.slice(0, hasHead ? f0 : a0), x, blob.slice(a0)], { type }) };
 }

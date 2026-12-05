@@ -2,8 +2,10 @@
 // Files go through a public Piping Server (ppng.io): a pure relay that streams the sender's upload
 // straight into the receiver's download and stores nothing. Works through any Wi‑Fi / mobile network,
 // no accounts, no keys. Each file is split into 4 parallel streams for speed.
-const HOSTS = ['https://ppng.io'];
-const PARTS = 4;
+// two independent relays: the first file's header goes through both, the one that reaches the other
+// device is used for the rest (a relay blocked on one network does not break the transfer)
+const HOSTS = ['https://ppng.io', 'https://piping.onrender.com'];
+const PARTS = 3; // 3 up + 3 down stays within a browser's 6 connections per relay
 
 export const newCode = () => String(Math.floor(100000 + Math.random() * 900000));
 const path = (host, code, n, k) => `${host}/vibra-x-${code}-${n}-${k}`;
@@ -53,12 +55,16 @@ function push(url, body, onProgress, signal) {
 // onFile({ meta, blob, cover }) ; onStatus(kind, data). Returns stop().
 export async function receive(code, { onFile, onStatus }) {
   const ctl = new AbortController(); const { signal } = ctl;
-  const host = HOSTS[0];
+  let host = HOSTS[0];
+  try { navigator.wakeLock?.request('screen').then(l => signal.addEventListener('abort', () => l.release())).catch(() => {}); } catch {}
   (async () => {
     onStatus('waiting');
     try {
       for (let n = 0; ; n++) {
-        const head = JSON.parse(await (await pull(path(host, code, n, 'h'), signal)).text());
+        let head;
+        if (n === 0) [host, head] = await firstOf(HOSTS.map(h => sig => pull(path(h, code, 0, 'h'), anySignal(signal, sig)).then(b => b.text())), signal);
+        else head = await (await pull(path(host, code, n, 'h'), signal)).text();
+        head = JSON.parse(head);
         if (head.done) { onStatus('done'); break; }
         if (n === 0) onStatus('connected');
         onStatus('file', head.meta);
@@ -76,7 +82,7 @@ export async function receive(code, { onFile, onStatus }) {
 
 // items: [{ meta, blob, cover }]
 export async function send(code, items, onStatus) {
-  const host = HOSTS[0];
+  let host = HOSTS[0];
   const total = items.reduce((a, b) => a + b.blob.size, 0);
   let base = 0;
   for (let n = 0; n < items.length; n++) {
@@ -84,7 +90,9 @@ export async function send(code, items, onStatus) {
     const parts = blob.size > 256 * 1024 ? PARTS : 1;
     const head = { meta, size: blob.size, type: blob.type, parts, cover: cover ? await blobToB64(cover) : '', coverType: cover?.type || '' };
     // the header waits until the receiver is there; 2 minutes for the first file
-    await withTimeout(push(path(host, code, n, 'h'), JSON.stringify(head)), n === 0 ? 120000 : 60000);
+    const body = JSON.stringify(head);
+    if (n === 0) [host] = await withTimeout(firstOf(HOSTS.map(h => sig => push(path(h, code, 0, 'h'), body, null, sig))), 600000);
+    else await withTimeout(push(path(host, code, n, 'h'), body), 120000);
     if (n === 0) onStatus?.('connected');
     const step = Math.ceil(blob.size / parts); const done = new Array(parts).fill(0);
     await Promise.all(Array.from({ length: parts }, (_, i) => push(path(host, code, n, 'p' + i), blob.slice(i * step, (i + 1) * step), b => {
@@ -94,6 +102,26 @@ export async function send(code, items, onStatus) {
   }
   await withTimeout(push(path(host, code, items.length, 'h'), JSON.stringify({ done: true })), 30000).catch(() => {});
   onStatus?.('done');
+}
+
+// Runs one task per relay; the first to succeed wins (if several succeed within 1.5 s, the first relay
+// in the list wins: both devices then agree). The others are cancelled. → [host, result]
+function firstOf(tasks, outer) {
+  return new Promise((res, rej) => {
+    const ctl = tasks.map(() => new AbortController());
+    const ok = new Map(); let fails = 0, timer = null;
+    const finish = () => { const i = Math.min(...ok.keys()); ctl.forEach((c, k) => k !== i && c.abort()); res([HOSTS[i], ok.get(i)]); };
+    outer?.addEventListener('abort', () => ctl.forEach(c => c.abort()));
+    tasks.forEach((t, i) => t(ctl[i].signal).then(v => {
+      ok.set(i, v);
+      if (i === 0) { clearTimeout(timer); finish(); } else if (!timer) timer = setTimeout(finish, 1500);
+    }, e => { if (++fails === tasks.length) rej(e); }));
+  });
+}
+function anySignal(...sigs) {
+  const c = new AbortController();
+  sigs.forEach(s => s && (s.aborted ? c.abort() : s.addEventListener('abort', () => c.abort())));
+  return c.signal;
 }
 
 function withTimeout(p, ms) {

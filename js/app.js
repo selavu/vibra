@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 
 // ---------------- state ----------------
 const DEFAULTS = {

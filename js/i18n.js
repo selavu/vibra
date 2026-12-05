@@ -90,7 +90,7 @@ const ru = {
   rcvTitle: 'Приём треков', rcvCode: 'Код для отправки', rcvHow: 'На компьютере или другом устройстве открой Vibra по этой ссылке и введи код:',
   rcvWaiting: 'Жду подключения…', rcvConnected: 'Подключено! Принимаю…', rcvGot: (n) => `Получено треков: ${n}`, close: 'Закрыть',
   sendTitle: 'Отправка треков', enterCode: 'Код получателя', connect: 'Подключиться', sending: 'Отправляю…', sent: 'Отправлено!',
-  dropHere: 'Перетащи музыку сюда или нажми, чтобы выбрать', sendPick: 'Выбери треки из библиотеки', connFail: 'Не удалось подключиться. Проверь код.',
+  dropHere: 'Перетащи музыку сюда или нажми, чтобы выбрать', sendPick: 'Выбери треки из библиотеки', connFail: 'Не удалось связаться. На телефоне открой «Импорт» → «Принять», введи этот код здесь и не блокируй экран телефона.',
   sendLibrary: 'Отправить из библиотеки', transferNote: 'Держи приложение открытым на обоих устройствах до конца передачи. Файлы нигде не хранятся — идут сразу с устройства на устройство через интернет.',
   // settings
   general: 'Основное', language: 'Язык', theme: 'Тема', th_dark: 'Тёмная', th_light: 'Светлая', th_mono: 'Чёрно‑белая', th_system: 'Как в системе', th_monoS: 'Ч/Б', th_auto: 'Авто',
@@ -190,7 +190,7 @@ const en = {
   rcvTitle: 'Receive tracks', rcvCode: 'Code', rcvHow: 'On your computer or another device open Vibra at this link and enter the code:',
   rcvWaiting: 'Waiting for connection…', rcvConnected: 'Connected! Receiving…', rcvGot: n => `Tracks received: ${n}`, close: 'Close',
   sendTitle: 'Send tracks', enterCode: 'Receiver code', connect: 'Connect', sending: 'Sending…', sent: 'Sent!',
-  dropHere: 'Drop music here or click to choose', sendPick: 'Pick tracks from your library', connFail: 'Could not connect. Check the code.',
+  dropHere: 'Drop music here or click to choose', sendPick: 'Pick tracks from your library', connFail: 'Could not connect. On the phone open Import → Receive, enter its code here and keep the phone screen on.',
   sendLibrary: 'Send from library', transferNote: 'Keep the app open on both devices until it finishes. Files are not stored anywhere — they stream from device to device over the internet.',
   general: 'General', language: 'Language', theme: 'Theme', th_dark: 'Dark', th_light: 'Light', th_mono: 'Black & white', th_system: 'System', th_monoS: 'B&W', th_auto: 'Auto',
   haptics: 'Haptic feedback', playback: 'Playback', fadeIn: 'Smooth fades', fadeSec: 'Fade duration',

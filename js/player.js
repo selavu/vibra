@@ -135,20 +135,20 @@ function commitListen() {
 const trueDur = () => {
   const d = audio.duration, t = getTrack(state.current);
   const r = t?.realDur;
-  if (r && (!isFinite(d) || !d || Math.abs(d - r) > r * 0.04)) return r;
+  if (r && (!isFinite(d) || !d || d > r * 1.04)) return r;
   return isFinite(d) && d ? d : (t?.duration || 0);
 };
 export const duration = trueDur;
 
 async function fixMp3(id, blob) {
   const t = getTrack(id);
-  if (!t || t.mp3chk || !/mpeg|mp3/.test(blob.type || t.type || '')) return blob;
+  if (!t || t.mp3chk >= 2 || !/mpeg|mp3/.test(blob.type || t.type || '')) return blob;
   try {
     const f = await mp3Fix(blob);
-    t.mp3chk = 1;
+    t.mp3chk = 2;
     if (f) {
       t.realDur = f.dur; t.duration = Math.round(f.dur);
-      if (f.cut) { blob = new Blob([blob.slice(0, f.cut[0]), blob.slice(f.cut[0] + f.cut[1])], { type: 'audio/mpeg' }); db.put('audio', { id, blob }).catch(() => {}); }
+      if (f.blob) { blob = f.blob; db.put('audio', { id, blob }).catch(() => {}); }
     }
     onMeta(t);
   } catch {}
@@ -258,17 +258,8 @@ export async function pause() {
 }
 export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
 export function stop() { ++fadeToken; els.forEach(e => e.pause()); state.playing = false; emit(); }
-// Seek: mute at once, jump, fade back in when the new spot is ready (no stutter, no old sound).
 export function seek(t) {
-  const tk = ++seekTok;
-  const live = state.playing && !audio.paused;
-  if (live) {
-    fadeTo(0, 0);
-    const a = audio;
-    const back = () => { if (tk === seekTok && a === audio && state.playing) fadeTo(1, cfg.fadeIn ? 0.18 : 0.04); };
-    a.addEventListener('seeked', back, { once: true });
-    setTimeout(back, 700);
-  }
+  if (endFading && state.playing) fadeTo(1, 0);
   endFading = false;
   audio.currentTime = t; lastT = t;
   emit('time');
