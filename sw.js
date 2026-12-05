@@ -1,5 +1,5 @@
 // Vibra service worker: app works fully offline after the first visit.
-const VERSION = 'vibra-v1.3.0';
+const VERSION = 'vibra-v1.4.0';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/util.js', 'js/db.js', 'js/i18n.js', 'js/player.js', 'js/haptics.js',
@@ -26,12 +26,13 @@ self.addEventListener('fetch', e => {
         .catch(() => caches.match('index.html', { ignoreSearch: true })));
       return;
     }
-    // stale-while-revalidate: instant from cache, refreshed in the background
-    e.respondWith(caches.open(VERSION).then(cache => cache.match(req, { ignoreSearch: true }).then(hit => {
-      const net = fetch(req).then(r => { if (r.ok) cache.put(req, r.clone()); return r; }).catch(() => hit);
-      if (hit) { e.waitUntil(net); return hit; }
-      return net;
-    })));
+    // network-first (so a new version is used right away), cache when offline or the network is slow
+    e.respondWith(caches.open(VERSION).then(cache => {
+      const net = fetch(req, { cache: 'no-cache' }).then(r => { if (r.ok) cache.put(req, r.clone()); return r; });
+      const slow = new Promise(res => setTimeout(res, 4000)).then(() => cache.match(req, { ignoreSearch: true }));
+      return Promise.race([net.catch(() => cache.match(req, { ignoreSearch: true })), slow.then(h => h || net)])
+        .then(r => r || net);
+    }));
     return;
   }
   // libraries from CDN (AI model runtime, P2P transfer) — cache so they work offline later

@@ -19,6 +19,10 @@ export const PRESETS = {
 
 // Tell iOS this is music playback: keeps playing in background / with the silent switch on.
 try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+// The microphone can't record in the 'playback' category → switch while recording.
+export function setRecording(on) {
+  try { if (navigator.audioSession) navigator.audioSession.type = on ? 'play-and-record' : 'playback'; } catch {}
+}
 
 const audio = new Audio();
 audio.preload = 'auto';
@@ -52,11 +56,13 @@ export function init(opts) {
   Object.assign(cfg, opts.config || {});
   state.shuffle = !!opts.shuffle; state.repeat = opts.repeat || 'off';
 }
-export function configure(c) { Object.assign(cfg, c); applyEq(); }
+export function configure(c) { Object.assign(cfg, c); applyEq(); if (state.playing) ensureGraph(); }
 export const el = audio;
 
+// The Web Audio graph (EQ + gain) is needed for EQ and for smooth fades: iOS ignores <audio>.volume.
+const wantGraph = () => cfg.audioFx || cfg.fadeIn || cfg.eqOn;
 function ensureGraph() {
-  if (ctx || !cfg.audioFx) return;
+  if (ctx || !wantGraph()) return;
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return;
   try {
@@ -72,6 +78,8 @@ function ensureGraph() {
     gainNode = ctx.createGain();
     node.connect(gainNode); gainNode.connect(ctx.destination);
     applyEq();
+    // iOS may suspend/interrupt the context (calls, other apps): resume when we should be playing
+    ctx.onstatechange = () => { if (ctx.state !== 'running' && state.playing) ctx.resume().catch(() => {}); };
   } catch (e) { console.warn('audio graph failed', e); ctx = null; }
 }
 export function applyEq() {
@@ -91,7 +99,7 @@ function silentWav() {
 }
 let unlocked = false;
 export function unlock() {
-  if (cfg.audioFx) ensureGraph();
+  ensureGraph();
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   if (unlocked) return;
   unlocked = true;
@@ -112,11 +120,14 @@ function commitListen() {
 }
 
 async function load(i, autoplay = true) {
+  if (autoplay && state.playing && !audio.paused && cfg.fadeIn && !endFading) await fadeOut(0.35);
+  endFading = false;
   commitListen();
   state.index = i;
   const id = state.current;
   if (!id) { stop(); return; }
-  const blob = await db.blob(id);
+  const blob = (pre && pre.id === id) ? await pre.p : await db.blob(id);
+  pre = null;
   if (!blob) { console.warn('missing audio', id); return next(true); }
   if (objUrl) URL.revokeObjectURL(objUrl);
   objUrl = URL.createObjectURL(blob);
@@ -127,15 +138,26 @@ async function load(i, autoplay = true) {
   if (autoplay) await play(false);
 }
 
+// fades: resume/start fade in, pause fades out, track end fades out, switching fades quickly
+let fadeToken = 0, endFading = false, pre = null;
+// load the next track's audio ahead of time so the transition has no gap
+function prefetchNext() {
+  const i = state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
+  const id = state.queue[i];
+  if (id && id !== state.current && (!pre || pre.id !== id)) pre = { id, p: db.blob(id) };
+}
+const fadeSec = () => Math.max(0.2, +cfg.fadeSec || 1.5);
 export async function play(fade = true) {
   if (!state.current) return;
   ensureGraph();
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-  const resuming = fade && cfg.fadeIn && audio.currentTime > 0.5;
-  if (resuming) fadeTo(0, 0);
-  else fadeTo(1, 0);
+  const token = ++fadeToken;
+  const smooth = cfg.fadeIn;
+  if (smooth) fadeTo(0, 0); else fadeTo(1, 0);
   try { await audio.play(); } catch (e) { console.warn(e); state.playing = false; emit(); return; }
-  if (resuming) fadeTo(1, cfg.fadeSec);
+  if (token !== fadeToken) { if (!audio.paused && !state.playing) { state.playing = true; emit(); } return; }
+  // resume after a pause: the full fade; a new track: a softer, shorter one
+  if (smooth) fadeTo(1, fade && audio.currentTime > 0.5 ? fadeSec() : Math.min(0.8, fadeSec()));
   state.playing = true; emit();
 }
 function fadeTo(v, sec) {
@@ -146,7 +168,7 @@ function fadeTo(v, sec) {
     if (sec > 0) g.linearRampToValueAtTime(Math.max(v, 0.0001), now + sec);
     else g.setValueAtTime(Math.max(v, 0.0001), now);
   } else {
-    // works on desktop/Android; iOS ignores element volume
+    // desktop / Android without the graph (iOS ignores element volume)
     clearInterval(fadeTo.t);
     if (!sec) { try { audio.volume = v; } catch {} return; }
     const start = audio.volume, t0 = performance.now();
@@ -157,10 +179,27 @@ function fadeTo(v, sec) {
     }, 40);
   }
 }
-export function pause() { audio.pause(); state.playing = false; emit(); }
+function fadeOut(sec) {
+  fadeTo(0, sec);
+  return new Promise(r => setTimeout(r, sec * 1000 + 30));
+}
+export async function pause() {
+  const token = ++fadeToken;
+  const wasPlaying = !audio.paused;
+  state.playing = false; emit();
+  if (wasPlaying && cfg.fadeIn) {
+    await fadeOut(Math.min(1.2, fadeSec()));
+    if (token !== fadeToken) return; // play was pressed during the fade
+  }
+  audio.pause();
+}
 export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
-export function stop() { audio.pause(); state.playing = false; emit(); }
-export function seek(t) { audio.currentTime = t; lastT = t; emit('time'); }
+export function stop() { ++fadeToken; audio.pause(); state.playing = false; emit(); }
+export function seek(t) {
+  audio.currentTime = t; lastT = t;
+  if (endFading && audio.duration - t > 3) { endFading = false; if (state.playing) fadeTo(1, 0.2); }
+  emit('time');
+}
 
 export function setQueue(ids, start = 0, { shuffle } = {}) {
   ids = ids.slice();
@@ -176,7 +215,7 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
 }
 export function next(auto = false) {
   if (!state.queue.length) return;
-  if (auto && state.repeat === 'one') { audio.currentTime = 0; return play(false); }
+  if (auto && state.repeat === 'one') { endFading = false; audio.currentTime = 0; return play(false); }
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;
@@ -274,6 +313,11 @@ audio.addEventListener('timeupdate', () => {
   if (d > 0 && d < 2.5 && !audio.paused) listened += d;
   lastT = t;
   emit('time');
+  if (cfg.fadeIn && state.playing && !endFading && audio.duration && isFinite(audio.duration) && audio.duration > 8) {
+    const left = audio.duration - t;
+    if (left > 0 && left <= Math.min(fadeSec(), 3)) { endFading = true; fadeTo(0, left); }
+  }
+  if (state.playing && audio.duration && audio.duration - t < 12) prefetchNext();
   if ('mediaSession' in navigator && audio.duration && isFinite(audio.duration)) {
     try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(t, audio.duration), playbackRate: 1 }); } catch {}
   }
@@ -283,3 +327,4 @@ audio.addEventListener('pause', () => { if (state.current && state.playing && !a
 audio.addEventListener('play', () => { if (state.current && !state.playing) { state.playing = true; emit(); } });
 audio.addEventListener('error', () => { console.warn('audio error', audio.error); });
 window.addEventListener('pagehide', commitListen);
+export const level = () => (gainNode ? gainNode.gain.value : audio.volume);

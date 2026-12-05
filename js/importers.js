@@ -52,6 +52,9 @@ export async function makeTrack(file, { source = 'file', fileName, meta = {} } =
 // ---------- TikTok ----------
 export function isTikTok(url) { return /(^|[./])tiktok\.com\//i.test(url); }
 export function isYouTube(url) { return /(^|[./])(youtube\.com|youtu\.be|music\.youtube\.com)\//i.test(url); }
+export function isShazam(url) { return /(^|[./])shazam\.com\//i.test(url); }
+export function isAppleMusic(url) { return /(^|[./])music\.apple\.com\//i.test(url); }
+export function isSpotify(url) { return /(^|[./])(open\.)?spotify\.com\/(track|intl-[a-z]+\/track)/i.test(url); }
 export function isInstagram(url) { return /(^|[./])instagram\.com\//i.test(url); }
 
 const TIKWM = ['https://www.tikwm.com', 'https://tikwm.com'];
@@ -175,6 +178,10 @@ async function linkMeta(url, filename) {
       try { const c = await fetchT(j.thumbnail_url, {}, 8000); if (c.ok) meta.cover = await c.blob(); } catch {}
     }
   } catch {}
+  if (!meta.title && isInstagram(url)) {
+    const id = (url.match(/\/(?:reel|reels|p|tv)\/([\w-]+)/) || [])[1] || '';
+    meta.title = `Instagram Reel${id ? ' · ' + id.slice(0, 6) : ''}`; meta.artist = 'Instagram';
+  }
   if (!meta.title && filename) meta.title = filename.replace(/\.[a-z0-9]+$/i, '').replace(/\s+-\s+[^-]+$/, '');
   return meta;
 }
@@ -196,10 +203,10 @@ async function fetchViaInvidious(url, onStatus) {
   const id = ytId(url);
   if (!id) throw new StepError('api', 'no id');
   let lastErr = 'no server';
-  for (const host of await invidiousServers()) {
+  for (const host of (await invidiousServers()).flatMap(h => [h, h, h])) { // temporary backend errors: retry
     try {
       const j = await (await fetchT(`${host}/api/v1/videos/${id}?local=true&fields=title,author,lengthSeconds,adaptiveFormats,error`, {}, 20000)).json();
-      if (j.error) { lastErr = j.error; if (/private|unavailable|removed|age/i.test(j.error)) throw new StepError('content', j.error); continue; }
+      if (j.error) { lastErr = j.error; if (/private|unavailable|removed|age/i.test(j.error)) throw new StepError('content', j.error); await new Promise(r => setTimeout(r, 1500)); continue; }
       const fmts = (j.adaptiveFormats || []).filter(f => /^audio\/mp4/.test(f.type || '')).sort((a, b) => (+b.bitrate || 0) - (+a.bitrate || 0));
       if (!fmts.length) { lastErr = 'no audio'; continue; }
       onStatus?.('download', 0);
@@ -261,6 +268,134 @@ export async function fetchViaCobalt(url, onStatus) {
   throw new StepError(/private|unavailable|age/i.test(lastErr) ? 'content' : 'api', lastErr);
 }
 
+// ---------- Find a song by name / Shazam / Apple Music / Spotify and download the full track ----------
+// Apple's catalogue gives the exact title, artist, cover and length; YouTube search finds a recording of
+// it (the one whose length matches best, no live/cover/remix), then the usual YouTube path downloads it.
+const PIPED_SEARCH = ['https://api.piped.private.coffee'];
+const songOf = r => ({ title: r.trackName, artist: r.artistName, album: r.collectionName || '', art: (r.artworkUrl100 || '').replace('100x100', '600x600'), duration: Math.round((r.trackTimeMillis || 0) / 1000) });
+async function itunesSong(term, want = {}) {
+  try {
+    const j = await (await fetchT(`https://itunes.apple.com/search?media=music&entity=musicTrack&limit=10&term=${encodeURIComponent(term)}`, {}, 10000)).json();
+    const res = j.results || [];
+    if (!res.length) return null;
+    const odd = /remix|live|version|karaoke|instrumental|acoustic|cover|sped|slowed|tribute|kidz bop/i;
+    const asked = odd.test(term);
+    const nt = norm(want.title), na = norm(want.artist);
+    let best = res[0], bs = -1e9;
+    res.forEach((r, i) => {
+      let sc = -i * 0.5;
+      const t = norm(r.trackName), a = norm(r.artistName);
+      if (nt && t === nt) sc += 6; else if (nt && t.includes(nt)) sc += 2;
+      if (na && (a === na || a.includes(na))) sc += 5;
+      if (!asked && odd.test(`${r.trackName} ${r.collectionName} ${r.artistName}`)) sc -= 4;
+      if (/ & |feat|ft\./i.test(r.artistName) && !/ & |feat|ft\./i.test(term)) sc -= 1;
+      if (sc > bs) { bs = sc; best = r; }
+    });
+    return songOf(best);
+  } catch {}
+  return null;
+}
+async function itunesById(id) {
+  try {
+    const j = await (await fetchT(`https://itunes.apple.com/lookup?id=${id}`, {}, 10000)).json();
+    const r = j.results?.find(x => x.kind === 'song') || j.results?.[0];
+    if (r?.trackName) return { title: r.trackName, artist: r.artistName, album: r.collectionName || '', art: (r.artworkUrl100 || '').replace('100x100', '600x600'), duration: Math.round((r.trackTimeMillis || 0) / 1000) };
+  } catch {}
+  return null;
+}
+async function ytSearch(q) {
+  const out = [];
+  for (const host of await invidiousServers()) {
+    try {
+      const j = await (await fetchT(`${host}/api/v1/search?type=video&q=${encodeURIComponent(q)}&fields=videoId,title,author,lengthSeconds`, {}, 12000)).json();
+      if (Array.isArray(j) && j.length) { j.forEach(v => out.push({ id: v.videoId, title: v.title, author: v.author, dur: v.lengthSeconds })); return out; }
+    } catch {}
+  }
+  for (const host of PIPED_SEARCH) {
+    try {
+      const j = await (await fetchT(`${host}/search?filter=videos&q=${encodeURIComponent(q)}`, {}, 12000)).json();
+      (j.items || []).filter(v => v.type === 'stream').forEach(v => out.push({ id: (v.url.match(/v=([\w-]{11})/) || [])[1], title: v.title, author: v.uploaderName, dur: v.duration }));
+      if (out.length) return out;
+    } catch {}
+  }
+  return out;
+}
+const norm = s => (s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function pickVideo(list, want) {
+  const bad = /\b(live|концерт|cover|кавер|remix|ремикс|reaction|реакция|karaoke|караоке|sped ?up|slowed|nightcore|8d|instrumental|минус|tutorial|lesson|урок)\b/i;
+  const wantText = norm(`${want.artist} ${want.title}`);
+  let best = null, bestScore = -1e9;
+  for (const v of list.slice(0, 12)) {
+    if (!v.id) continue;
+    const t = norm(v.title), a = norm(v.author);
+    let sc = 0;
+    if (want.title && t.includes(norm(want.title))) sc += 4;
+    if (want.artist && (a.includes(norm(want.artist)) || t.includes(norm(want.artist)))) sc += 3;
+    if (/ topic$/.test(a) || /official audio|audio oficial|официальное аудио/i.test(v.title)) sc += 2;
+    if (bad.test(v.title) && !bad.test(wantText)) sc -= 6;
+    if (want.duration && v.dur) { const d = Math.abs(v.dur - want.duration); sc += d <= 3 ? 5 : d <= 10 ? 3 : d <= 30 ? 0 : -4; }
+    else if (v.dur > 900) sc -= 3;
+    sc -= list.indexOf(v) * 0.3;
+    if (sc > bestScore) { bestScore = sc; best = v; }
+  }
+  return best;
+}
+// What song does this text / link mean? → { title, artist, album, art, duration } or a bare query
+export async function resolveSong(text) {
+  const url = (text.match(/https?:\/\/\S+/) || [])[0] || '';
+  if (url && isAppleMusic(url)) {
+    const id = (url.match(/[?&]i=(\d+)/) || url.match(/\/song\/[^/]+\/(\d+)/) || [])[1];
+    if (id) { const r = await itunesById(id); if (r) return r; }
+  }
+  if (url && isSpotify(url)) {
+    try { const j = await (await fetchT(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`, {}, 8000)).json(); if (j.title) return (await itunesSong(j.title, { title: j.title })) || { title: j.title, artist: '', query: j.title }; } catch {}
+  }
+  // Shazam share text: "I used Shazam to discover <Title> by <Artist>. https://www.shazam.com/track/…"
+  let q = text.replace(/https?:\/\/\S+/g, ' ');
+  const by = q.match(/discover\s+(.+?)\s+by\s+(.+?)[.!]?\s*$/i);
+  if (by) { const r = await itunesSong(`${by[2]} ${by[1]}`, { title: by[1], artist: by[2] }); return r || { title: by[1].trim(), artist: by[2].trim() }; }
+  const quoted = q.match(/[«"“]([^»"”]+)[»"”]/);
+  if (quoted) {
+    const title = quoted[1].trim();
+    const after = q.slice(q.indexOf(quoted[0]) + quoted[0].length);
+    const artist = ((after.match(/(?:исполнител[ья]|by|от|—|–|-)\s*([^.,:!?\n]+)/i) || [])[1] || '').replace(/\b(с помощью|в|in|on)\s*$/i, '').replace(/\s*(с помощью|в|in)\s+shazam.*$/i, '').trim();
+    const r = await itunesSong(`${artist} ${title}`.trim(), { title, artist });
+    return r || { title, artist, query: `${artist} ${title}`.trim() };
+  }
+  q = q.replace(/\bI used Shazam to discover\b|\bShazam\b|с помощью|использую|использовал[аи]?|чтобы найти|нашёл|нашел|нашла|песню|трек|исполнител[ья]/gi, ' ')
+    .replace(/[«»"“”,.:;!?—–]/g, ' ').replace(/(^|\s)(я|в|на|i|in|on)(?=\s|$)/gi, ' ').replace(/\s+/g, ' ').trim();
+  if (!q && url && isShazam(url)) q = (url.match(/\/(?:track|song)\/\d+\/([^/?#]+)/) || [])[1]?.replace(/-/g, ' ') || '';
+  if (!q && url && isAppleMusic(url)) q = (url.match(/\/(?:album|song)\/([^/?#]+)\//) || [])[1]?.replace(/-/g, ' ') || '';
+  if (!q) return null;
+  return (await itunesSong(q)) || { title: q, artist: '', query: q };
+}
+export async function findSong(textOrSong, onStatus) {
+  onStatus?.('search');
+  const want = typeof textOrSong === 'string' ? await resolveSong(textOrSong) : textOrSong;
+  if (!want) throw new StepError('notfound', 'no song');
+  const q = want.query || `${want.artist} ${want.title}`.trim();
+  const list = await ytSearch(q);
+  // the best match first, then the next ones if a download fails
+  const cands = [];
+  let rest = list.slice();
+  for (let k = 0; k < 3; k++) { const v = pickVideo(rest, want); if (!v) break; cands.push(v); rest = rest.filter(x => x !== v); }
+  if (!cands.length) throw new StepError('notfound', q);
+  let item = null, err = null;
+  for (const v of cands) {
+    onStatus?.('fetch');
+    try { item = await fetchYouTube(`https://www.youtube.com/watch?v=${v.id}`, onStatus); break; } catch (e) { err = e; }
+  }
+  if (!item) throw err;
+  if (want.artist || !want.query) {
+    item.track.title = want.title || item.track.title;
+    item.track.artist = want.artist || item.track.artist;
+    if (want.album) item.track.album = want.album;
+  }
+  if (want.art) { try { const c = await fetchT(want.art, {}, 8000); if (c.ok) item.track.cover = await squareImage(await c.blob()); } catch {} }
+  item.track.fileName = `${item.track.artist ? item.track.artist + ' - ' : ''}${item.track.title}.${ext(item.track.fileName) || 'm4a'}`.replace(/[\\/:*?"<>|]/g, '');
+  return item;
+}
+
 // ---------- Podcasts (Apple Podcasts catalogue + the show's own RSS feed) ----------
 export async function searchPodcasts(term) {
   const r = await fetch(`https://itunes.apple.com/search?media=podcast&limit=25&term=${encodeURIComponent(term)}`);
@@ -303,7 +438,12 @@ async function rssEpisodes(feed) {
   }).filter(e => e.url);
 }
 export async function downloadEpisode(ep, show, onProgress) {
-  const r = await fetch(ep.url);
+  // feeds often list http:// links (blocked on an https page): try https first
+  const urls = [...new Set([ep.url.replace(/^http:\/\//, 'https://'), ep.url])].filter(u => u.startsWith('https://'));
+  let r = null;
+  for (const u of urls) { try { r = await fetch(u); if (r.ok && r.body) break; } catch { r = null; } }
+  // the podcast's server doesn't allow downloads from web pages (no CORS)
+  if (!r) throw new StepError('cors', 'cors');
   if (!r.ok || !r.body) throw new StepError('download', 'HTTP ' + r.status);
   const total = +r.headers.get('content-length') || ep.size || 0;
   const reader = r.body.getReader();

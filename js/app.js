@@ -2,12 +2,12 @@ import { $, $$, esc, fmtTime, fmtSize, hashHue, icon, sleep, uid, clamp } from '
 import { db } from './db.js';
 import { t as T, setLang, getLang, LANGS } from './i18n.js';
 import * as P from './player.js';
-import { tap, setHaptics } from './haptics.js';
+import { tap, setHaptics, initHaptics } from './haptics.js';
 import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackBundle, ext } from './importers.js';
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -540,8 +540,9 @@ function importView() {
   const hist = JSON.parse(localStorage.getItem('vibra.heard') || '[]');
   return `<div class="hdr"><h1>${T('import')}</h1></div>
   <div class="card shazam-card">
-    <h3>${icon('shazam')} ${T('recTitle')}</h3><p>${T('recSub')}</p>
-    <button class="btn primary block" data-a="recMic" id="recbtn">${icon('mic')} ${T('recListen')}</button>
+    <h3>${icon('shazam')} ${T('recTitle')}</h3><p>${T('shzSteps')}</p>
+    <div class="row2"><a class="btn" href="shazam://" data-nohap style="text-decoration:none">${icon('shazam')} ${T('shzOpen')}</a><button class="btn primary" data-a="shzPaste">${icon('download')} ${T('shzPaste')}</button></div>
+    ${S.set.auddToken ? `<button class="btn block" data-a="recMic" id="recbtn" style="margin-top:10px">${icon('mic')} ${T('recListen')}</button>` : ''}
     ${hist.length ? `<div class="sec" style="margin:14px 0 4px">${T('recHistory')}</div>${hist.slice(0, 8).map((h, i) => `<button class="rank" data-a="recShow" data-i="${i}" style="width:100%;text-align:left">${h.art ? `<div class="cov"><img src="${esc(h.art)}" alt=""></div>` : `<div class="cov" style="background:${gradFor(h.title)}">${icon('music')}</div>`}<div class="tinfo"><div class="tt">${esc(h.title)}</div><div class="ts">${esc(h.artist)}</div></div></button>`).join('')}` : ''}
   </div>
   <div class="card">
@@ -589,9 +590,11 @@ function recResultSheet(r, track) {
     </div><div style="height:16px"></div>
     <div style="display:flex;flex-direction:column;gap:10px">
       ${track ? `<button class="btn primary" id="rapply">${icon('check')} ${T('recApply')}</button>` : ''}
-      ${r.link ? `<a class="btn ${track ? '' : 'primary'}" href="${esc(r.link)}" target="_blank" rel="noopener" style="text-decoration:none">${icon('link')} ${T('recOpen')}</a>` : ''}
+      ${track ? '' : `<button class="btn primary" id="rdl">${icon('download')} ${T('songDownload')}</button>`}
+      ${r.link ? `<a class="btn" href="${esc(r.link)}" target="_blank" rel="noopener" style="text-decoration:none">${icon('link')} ${T('recOpen')}</a>` : ''}
       <button class="btn" id="rcopy">${icon('share')} ${T('share')}</button>
     </div>`, (sh, close) => {
+    if ($('#rdl', sh)) $('#rdl', sh).onclick = () => { close(); downloadSong({ title: r.title, artist: r.artist, album: r.album, art: r.art }); };
     $('#rcopy', sh).onclick = async () => { const text = `${r.artist} — ${r.title}${r.link ? '\n' + r.link : ''}`; try { await navigator.share({ text }); } catch { try { await navigator.clipboard.writeText(text); toast('✓'); } catch {} } };
     if (track) $('#rapply', sh).onclick = async () => {
       track.title = r.title; track.artist = r.artist; if (r.album) track.album = r.album;
@@ -621,7 +624,11 @@ async function recMic() {
   const tst = toast(T('recListening'), { progress: 0 });
   try {
     const { recordMic, recognize } = await import('./recognize.js');
-    const blob = await recordMic(10, p => { tst.update(T('recListening'), p); setBtn(`${icon('mic')} ${T('recListening')}`, p); });
+    if (P.state.playing) { P.stop(); }
+    P.setRecording(true);
+    let blob;
+    try { blob = await recordMic(10, p => { tst.update(T('recListening'), p); setBtn(`${icon('mic')} ${T('recListening')}`, p); }); }
+    finally { P.setRecording(false); }
     tst.update(T('recSearching'), null); setBtn(`${icon('search')} ${T('recSearching')}`);
     const r = await recognize(blob, S.set.auddToken);
     if (!r) { tst.close(T('recNone'), 3000); return; }
@@ -681,19 +688,29 @@ async function podcastShow(show) {
       try {
         const item = await downloadEpisode(ep, show, (p, got) => t2.update(`${ep.title} · ${fmtSize(got)}`, p));
         await addItems([item]); t2.close('✓ ' + ep.title); b.innerHTML = icon('check') + ' ' + T('done');
-      } catch (err) { console.warn(err); t2.close(T('importFail') + ': ' + (err.message || ''), 3500); b.disabled = false; }
+      } catch (err) {
+        console.warn(err);
+        if (err.step === 'cors') {
+          // the file can still be opened in Safari → Share → Save to Files → import it from Files
+          t2.close(T('podNoCors'), 6000);
+          b.outerHTML = `<a class="btn" href="${esc(ep.url.replace(/^http:\/\//, 'https://'))}" target="_blank" rel="noopener" data-nohap style="height:36px;margin-top:4px">${icon('share')} ${T('podOpenFile')}</a>`;
+        } else { t2.close(T('importFail') + ': ' + (err.message || ''), 3500); b.disabled = false; }
+      }
     });
   });
 }
 
 // ----- links (TikTok / YouTube / Instagram / direct) -----
 async function importLink(raw) {
-  const m = (raw || '').match(/https?:\/\/\S+/);
-  const url = m ? m[0].replace(/[)\]}>,.]+$/, '') : (raw || '').trim();
-  if (!/^https?:\/\//.test(url)) { toast(T('linkBad')); return; }
+  raw = (raw || '').trim();
+  if (!raw) { toast(T('linkBad')); return; }
+  const m = raw.match(/https?:\/\/\S+/);
+  const url = m ? m[0].replace(/[)\]}>,.]+$/, '') : '';
   if (!online()) { toast(T('offline')); return; }
   const I = await import('./importers.js');
   tap();
+  // a song name, or a Shazam / Apple Music / Spotify share → find the full track
+  if (!url || I.isShazam(url) || I.isAppleMusic(url) || I.isSpotify(url)) return downloadSong(raw);
   const tst = toast(T('tiktokFetching'), { progress: 0.1 });
   const onStatus = (s, p, got) => s === 'fetch' ? tst.update(T('tiktokFetching'), 0.15)
     : tst.update(T('tiktokDownloading') + (got ? ' · ' + fmtSize(got) : ''), p == null ? 0.5 : 0.2 + p * 0.8);
@@ -712,6 +729,21 @@ async function importLink(raw) {
     tst.close(`${T('importFail')}: ${why}${e.message ? ` (${e.message})` : ''}`, 6000);
   }
 }
+async function downloadSong(textOrSong) {
+  const I = await import('./importers.js');
+  const tst = toast(T('songSearching'), { progress: 0.08 });
+  try {
+    const item = await I.findSong(textOrSong, (st, p, got) => st === 'search' ? tst.update(T('songSearching'), 0.08)
+      : st === 'fetch' ? tst.update(T('tiktokFetching'), 0.15)
+      : tst.update(T('tiktokDownloading') + (got ? ' · ' + fmtSize(got) : ''), p == null ? 0.5 : 0.2 + p * 0.8));
+    await addItems([item]);
+    const inp = $('#tkurl'); if (inp) inp.value = '';
+    tst.close(`✓ ${item.track.artist ? item.track.artist + ' — ' : ''}${item.track.title}`, 3000); tap('heavy');
+  } catch (e) {
+    console.warn(e);
+    tst.close(`${T('importFail')}: ${e.step === 'notfound' ? T('songNotFound') : e.step === 'content' ? T('errContent') : T('errApi')}`, 5000);
+  }
+}
 function serverSheet() {
   openSheet(`<h3>${T('ownServer')}</h3>
     <p class="muted" style="font-size:14px">${T('serverText')}</p>
@@ -724,7 +756,7 @@ function serverSheet() {
 // ----- settings -----
 function sw(key, label, ic, sub = '') {
   return `<label class="cell"><span class="ico">${icon(ic)}</span><span class="lbl">${label}${sub ? `<div class="muted sub">${sub}</div>` : ''}</span>
-    <span class="switch"><input type="checkbox" data-set="${key}" ${S.set[key] ? 'checked' : ''}><span></span></span></label>`;
+    <span class="switch"><input type="checkbox" switch data-set="${key}" ${S.set[key] ? 'checked' : ''}><span></span></span></label>`;
 }
 function seg(key, opts) {
   return `<div class="seg">${opts.map(([v, l]) => `<button class="${String(S.set[key]) === String(v) ? 'on' : ''}" data-a="setSeg" data-k="${key}" data-v="${v}">${esc(l)}</button>`).join('')}</div>`;
@@ -747,12 +779,9 @@ function settingsView() {
   </div>
   <div class="sec">${T('soundSec')}</div>
   <div class="group">
-    ${sw('audioFx', T('audioFx'), 'sparkle', T('audioFxSub'))}
-    ${st.audioFx ? `
     <button class="cell" data-a="eq"><span class="ico">${icon('eq')}</span><span class="lbl">${T('eq')}</span><span class="val">${st.eqOn ? T('pr_' + st.eqPreset) : T('off')}</span>${icon('right', 'chev')}</button>
-    ${sw('fadeIn', T('fadeIn'), 'wave')}
-    ${st.fadeIn ? `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${T('fadeSec')}</span><span class="val" id="fadeval">${st.fadeSec.toFixed(1)} ${T('sec')}</span></div><input type="range" min="0.3" max="5" step="0.1" value="${st.fadeSec}" data-set="fadeSec" style="--p:${(st.fadeSec - 0.3) / 4.7 * 100}%"></div>` : ''}`
-    : `<div class="cell"><span class="lbl muted sub">${T('fxOffNote')}</span></div>`}
+    ${sw('fadeIn', T('fadeIn'), 'wave', T('fadeSub'))}
+    ${st.fadeIn ? `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${T('fadeSec')}</span><span class="val" id="fadeval">${st.fadeSec.toFixed(1)} ${T('sec')}</span></div><input type="range" min="0.3" max="5" step="0.1" value="${st.fadeSec}" data-set="fadeSec" style="--p:${(st.fadeSec - 0.3) / 4.7 * 100}%"></div>` : ''}
   </div>
   <div class="sec">${T('screenSec')}</div>
   <div class="group">
@@ -910,7 +939,7 @@ async function trackMenu(id, ctxPl) {
     { icon: 'list', label: T('addToPlaylist'), action: () => addToPlaylistSheet([id]) },
     { icon: t.favorite ? 'heartf' : 'heart', label: t.favorite ? T('unfavorite') : T('favorite'), action: async () => { await toggleFav([id]); render(); } },
     { icon: 'lyrics', label: T('lyricsT'), action: () => lyricsSheet(id) },
-    { icon: 'shazam', label: T('recTrack'), action: () => recTrack(id) },
+    ...(S.set.auddToken ? [{ icon: 'shazam', label: T('recTrack'), action: () => recTrack(id) }] : []),
     { icon: 'edit', label: T('edit'), action: () => editSheet(id) },
     { icon: 'share', label: T('share'), action: () => shareTracks([id]) },
     { icon: 'info', label: T('info'), action: () => infoSheet(id) },
@@ -1002,13 +1031,13 @@ function eqSheet() {
   const pct = v => ((v + 12) / 24 * 100) + '%';
   const html = `<h3>${T('eq')}</h3>
     <div class="card" style="font-size:13.5px">${T('eqNoFx')}</div>
-    <label class="cell" style="padding:8px 0"><span class="lbl">${T('eqOn')}</span><span class="switch"><input type="checkbox" id="eqon" ${s.eqOn ? 'checked' : ''}><span></span></span></label>
+    <label class="cell" style="padding:8px 0"><span class="lbl">${T('eqOn')}</span><span class="switch"><input type="checkbox" switch id="eqon" ${s.eqOn ? 'checked' : ''}><span></span></span></label>
     <div class="sec" style="margin-top:8px">${T('presets')}</div>
     <div class="toolbar" id="eqpr">${Object.keys(P.PRESETS).map(k => `<button class="chip ${s.eqPreset === k ? 'on' : ''}" data-p="${k}">${T('pr_' + k)}</button>`).join('')}</div>
     <div id="eqb">${P.BANDS.map((f, i) => `<div class="eqrow"><label>${f >= 1000 ? f / 1000 + 'k' : f}</label><input type="range" min="-12" max="12" step="0.5" value="${s.eq[i]}" data-b="${i}" style="--p:${pct(s.eq[i])}"><output>${s.eq[i] > 0 ? '+' : ''}${s.eq[i]}</output></div>`).join('')}</div>`;
   openSheet(html, sh => {
     const apply = () => { saveSet(); P.configure({ eqOn: s.eqOn, eq: s.eq }); };
-    const needFx = () => { if (!s.audioFx) { s.audioFx = true; P.configure({ audioFx: true }); toast(T('fxOnNote'), { ms: 4500 }); } };
+    const needFx = () => {};
     $('#eqon', sh).onchange = e => { s.eqOn = e.target.checked; if (s.eqOn) needFx(); tap(); apply(); if (S.full) renderFull(); };
     $('#eqpr', sh).onclick = e => {
       const b = e.target.closest('[data-p]'); if (!b) return;
@@ -1065,7 +1094,7 @@ function findLyricsSheet(id) {
   const t = tr(id);
   const html = `<h3>${T('findLyrics')}</h3>
     <div style="display:flex;gap:8px;margin-bottom:8px"><input class="tinput" id="lq" value="${esc([t.artist, t.title].filter(Boolean).join(' — '))}"><button class="btn" id="lgo">${icon('search')}</button></div>
-    <label class="cell" style="padding:6px 0"><span class="lbl" style="font-size:14px">${T('applyMeta')}</span><span class="switch"><input type="checkbox" id="lmeta" ${t.artist ? '' : 'checked'}><span></span></span></label>
+    <label class="cell" style="padding:6px 0"><span class="lbl" style="font-size:14px">${T('applyMeta')}</span><span class="switch"><input type="checkbox" switch id="lmeta" ${t.artist ? '' : 'checked'}><span></span></span></label>
     <div id="lres"><div class="empty" style="padding:30px">${T('searching')}</div></div>`;
   openSheet(html, (sh, close) => {
     let results = [];
@@ -1273,13 +1302,14 @@ function renderSendPage() {
   $('#sgo').onclick = async () => {
     const code = $('#scode').value.replace(/\D/g, '');
     if (code.length !== 6) return $('#scode').focus();
-    $('#sgo').disabled = true; $('#sst').textContent = T('sending');
+    $('#sgo').disabled = true; $('#sst').textContent = T('sending'); sendBusy = true;
     try {
       await X.send(code, files.map(f => ({ meta: { raw: true, fileName: f.name, title: f.name }, blob: f })), (k, d) => {
         if (k === 'progress') { $('#sbar').style.width = (d.sent / d.total * 100) + '%'; $('#sst').textContent = `${T('sending')} ${d.index + 1}/${d.count}`; }
       });
       $('#sst').textContent = T('sent') + ' ✓'; files = []; $('#sfiles').innerHTML = '';
     } catch (e) { console.warn(e); $('#sst').textContent = T('connFail'); $('#sgo').disabled = false; }
+    sendBusy = false;
   };
 }
 
@@ -1361,6 +1391,12 @@ const A = {
   resetStats: async () => { if (await confirmSheet(T('resetStatsConfirm'))) { await db.clear('plays'); for (const t of S.tracks.values()) { t.playCount = 0; t.lastPlayed = 0; await db.put('tracks', t); } statsCache = null; render(); } },
   // import
   recMic: () => recMic(),
+  shzPaste: async () => {
+    let v = '';
+    try { v = (await navigator.clipboard.readText()).trim(); } catch {}
+    if (!v) { const inp = $('#tkurl'); inp?.focus(); toast(T('shzEmpty'), { ms: 3500 }); return; }
+    downloadSong(v);
+  },
   recShow: d => { const h = JSON.parse(localStorage.getItem('vibra.heard') || '[]')[+d.i]; if (h) recResultSheet(h); },
   linkGo: async () => {
     const inp = $('#tkurl'); let v = inp.value.trim();
@@ -1552,7 +1588,8 @@ async function boot() {
   setLang(S.set.lang);
   applyTheme();
   setHaptics(S.set.haptics);
-  if (location.hash.startsWith('#send')) { renderSendPage(); return; }
+  initHaptics();
+  if (location.hash.startsWith('#send')) { registerSW(() => !sendBusy); renderSendPage(); return; }
   await loadAll();
   P.init({
     getTrack: tr, onPlayed, coverUrl,
@@ -1564,16 +1601,19 @@ async function boot() {
     try { const n = JSON.parse(localStorage.getItem('vibra.now') || 'null'); if (n?.queue?.length) await P.restore(n.queue, n.index, n.t); } catch {}
   }
   try { if (navigator.storage?.persist && !(await navigator.storage.persisted())) navigator.storage.persist(); } catch {}
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    // a new version was installed → switch to it once (after saving the queue/position)
-    const hadController = !!navigator.serviceWorker.controller;
-    let reloaded = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || reloaded || P.state.playing) return;
-      reloaded = true; saveNow(true); location.reload();
-    });
-    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
-  }
+  registerSW(() => !P.state.playing, () => saveNow(true));
+}
+// a new version was installed → switch to it once (when it's safe: not playing / not sending)
+let sendBusy = false;
+function registerSW(canReload, beforeReload) {
+  if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded || !canReload()) return;
+    reloaded = true; beforeReload?.(); location.reload();
+  });
+  navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
 }
 window.addEventListener('hashchange', () => { if (location.hash.startsWith('#send')) location.reload(); });
 boot();
