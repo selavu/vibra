@@ -7,15 +7,15 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
   lang: (navigator.language || 'ru').startsWith('ru') || (navigator.language || '').startsWith('uk') ? 'ru' : 'en',
-  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, audioFx: true,
+  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, audioFx: false, resume: true, bottomAdj: 0, v: 2,
   eqOn: false, eq: P.PRESETS.flat.slice(), eqPreset: 'flat',
   autoLyrics: true, whisper: 'Xenova/whisper-base', aiLang: (navigator.language || 'ru').startsWith('en') ? 'english' : 'russian',
-  sortKey: 'addedAt', sortDir: 'desc', shuffle: false, repeat: 'off',
+  sortKey: 'addedAt', sortDir: 'desc', shuffle: false, repeat: 'all',
 };
 const S = {
   tracks: new Map(),
@@ -31,6 +31,13 @@ const S = {
   statsPeriod: 'd7',
   scroll: {},
 };
+if (localStorage.getItem('vibra.settings') && (JSON.parse(localStorage.getItem('vibra.settings')).v || 1) < 2) {
+  // v2: background playback on iPhone needs the plain audio path; loop by default
+  S.set.audioFx = false; S.set.eqOn = false;
+  if (S.set.repeat === 'off') S.set.repeat = 'all';
+  S.set.v = 2;
+  localStorage.setItem('vibra.settings', JSON.stringify(S.set));
+}
 const saveSet = () => localStorage.setItem('vibra.settings', JSON.stringify(S.set));
 const tr = id => S.tracks.get(id);
 const artistOf = t => t?.artist || T('unknownArtist');
@@ -550,38 +557,55 @@ function importView() {
 
 // ----- settings -----
 function sw(key, label, ic, sub = '') {
-  return `<label class="cell"><span class="ico">${icon(ic)}</span><span class="lbl">${label}${sub ? `<div class="muted" style="font-size:12.5px">${sub}</div>` : ''}</span>
+  return `<label class="cell"><span class="ico">${icon(ic)}</span><span class="lbl">${label}${sub ? `<div class="muted sub">${sub}</div>` : ''}</span>
     <span class="switch"><input type="checkbox" data-set="${key}" ${S.set[key] ? 'checked' : ''}><span></span></span></label>`;
 }
+function seg(key, opts) {
+  return `<div class="seg">${opts.map(([v, l]) => `<button class="${String(S.set[key]) === String(v) ? 'on' : ''}" data-a="setSeg" data-k="${key}" data-v="${v}">${esc(l)}</button>`).join('')}</div>`;
+}
 function settingsView() {
-  const sel = (key, opts) => `<select data-set="${key}">${opts.map(([v, l]) => `<option value="${v}" ${String(S.set[key]) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  const sel = (key, opts) => `<span class="selwrap"><select data-set="${key}">${opts.map(([v, l]) => `<option value="${v}" ${String(S.set[key]) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>${icon('down')}</span>`;
+  const st = S.set;
   setTimeout(fillStorage, 0);
   return `<div class="hdr"><h1>${T('settings')}</h1></div>
-  <div class="sec">${T('general')}</div>
+  <div class="sec">${T('look')}</div>
   <div class="group">
-    <label class="cell"><span class="ico">${icon('globe')}</span><span class="lbl">${T('language')}</span>${sel('lang', LANGS)}</label>
-    <label class="cell"><span class="ico">${icon('moon')}</span><span class="lbl">${T('theme')}</span>${sel('theme', [['dark', T('th_dark')], ['light', T('th_light')], ['mono', T('th_mono')], ['system', T('th_system')]])}</label>
-    ${sw('haptics', T('haptics'), 'vibrate')}
+    <div class="cell col"><div class="row"><span class="ico">${icon('globe')}</span><span class="lbl">${T('language')}</span></div>${seg('lang', LANGS)}</div>
+    <div class="cell col"><div class="row"><span class="ico">${icon('moon')}</span><span class="lbl">${T('theme')}</span></div>${seg('theme', [['dark', T('th_dark')], ['light', T('th_light')], ['mono', T('th_monoS')], ['system', T('th_auto')]])}</div>
+    ${sw('haptics', T('haptics'), 'vibrate', T('hapticsSub'))}
   </div>
   <div class="sec">${T('playback')}</div>
   <div class="group">
+    <div class="cell col"><div class="row"><span class="ico">${icon('repeat')}</span><span class="lbl">${T('repeatMode')}<div class="muted sub">${T('repeatSub')}</div></span></div>${seg('repeat', [['off', T('rp_off')], ['all', T('rp_all')], ['one', T('rp_one')]])}</div>
+    ${sw('resume', T('resumeOpt'), 'play', T('resumeSub'))}
+  </div>
+  <div class="sec">${T('soundSec')}</div>
+  <div class="group">
+    ${sw('audioFx', T('audioFx'), 'sparkle', T('audioFxSub'))}
+    ${st.audioFx ? `
+    <button class="cell" data-a="eq"><span class="ico">${icon('eq')}</span><span class="lbl">${T('eq')}</span><span class="val">${st.eqOn ? T('pr_' + st.eqPreset) : T('off')}</span>${icon('right', 'chev')}</button>
     ${sw('fadeIn', T('fadeIn'), 'wave')}
-    <div class="cell"><span class="ico">${icon('clock')}</span><span class="lbl">${T('fadeSec')}<input type="range" min="0.3" max="5" step="0.1" value="${S.set.fadeSec}" data-set="fadeSec" style="--p:${(S.set.fadeSec - 0.3) / 4.7 * 100}%"></span><span class="val" id="fadeval">${S.set.fadeSec.toFixed(1)} s</span></div>
-    <button class="cell" style="width:100%" data-a="eq"><span class="ico">${icon('eq')}</span><span class="lbl" style="text-align:left">${T('eq')}</span><span class="val">${S.set.eqOn ? T('pr_' + S.set.eqPreset) || '✓' : '—'}</span></button>
-    ${sw('audioFx', T('audioFx'), 'eq', T('audioFxSub'))}
+    ${st.fadeIn ? `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${T('fadeSec')}</span><span class="val" id="fadeval">${st.fadeSec.toFixed(1)} ${T('sec')}</span></div><input type="range" min="0.3" max="5" step="0.1" value="${st.fadeSec}" data-set="fadeSec" style="--p:${(st.fadeSec - 0.3) / 4.7 * 100}%"></div>` : ''}`
+    : `<div class="cell"><span class="lbl muted sub">${T('fxOffNote')}</span></div>`}
+  </div>
+  <div class="sec">${T('screenSec')}</div>
+  <div class="group">
+    <div class="cell col"><div class="row"><span class="ico">${icon('phone')}</span><span class="lbl">${T('bottomAdj')}<div class="muted sub">${T('bottomAdjSub')}</div></span><span class="val" id="badjval">${st.bottomAdj > 0 ? '+' : ''}${st.bottomAdj} px</span></div>
+      <input type="range" min="-50" max="50" step="1" value="${st.bottomAdj}" data-set="bottomAdj" style="--p:${(st.bottomAdj + 50)}%">
+      <button class="chip" data-a="bottomAuto" style="align-self:flex-start">${T('auto')}</button></div>
   </div>
   <div class="sec">${T('lyricsSec')}</div>
   <div class="group">
-    ${sw('autoLyrics', T('autoLyrics'), 'lyrics')}
+    ${sw('autoLyrics', T('autoLyrics'), 'lyrics', T('autoLyricsSub'))}
     <label class="cell"><span class="ico">${icon('mic')}</span><span class="lbl">${T('aiLang')}</span>${sel('aiLang', AI_LANGS)}</label>
     <label class="cell"><span class="ico">${icon('ai')}</span><span class="lbl">${T('whisperModel')}</span>${sel('whisper', [['Xenova/whisper-tiny', T('wm_tiny')], ['Xenova/whisper-base', T('wm_base')], ['Xenova/whisper-small', T('wm_small')]])}</label>
   </div>
   <div class="sec">${T('storage')}</div>
   <div class="group">
     <div class="cell"><span class="ico">${icon('disk')}</span><span class="lbl">${T('used')}</span><span class="val" id="stUsed">…</span></div>
-    <button class="cell" style="width:100%" data-a="persist"><span class="ico">${icon('check')}</span><span class="lbl" style="text-align:left">${T('persist')}</span><span class="val" id="stPersist"></span></button>
-    <button class="cell" style="width:100%" data-a="exportAll"><span class="ico">${icon('share')}</span><span class="lbl" style="text-align:left">${T('exportAll')}</span></button>
-    <button class="cell" style="width:100%;color:var(--danger)" data-a="clearLib"><span class="ico">${icon('trash')}</span><span class="lbl" style="text-align:left">${T('clearLib')}</span></button>
+    <button class="cell" data-a="persist"><span class="ico">${icon('check')}</span><span class="lbl">${T('persist')}</span><span class="val" id="stPersist"></span></button>
+    <button class="cell" data-a="exportAll"><span class="ico">${icon('share')}</span><span class="lbl">${T('exportAll')}</span>${icon('right', 'chev')}</button>
+    <button class="cell" style="color:var(--danger)" data-a="clearLib"><span class="ico">${icon('trash')}</span><span class="lbl">${T('clearLib')}</span></button>
   </div>
   <div class="sec">${T('about')}</div>
   <div class="card"><div class="logo" style="margin-bottom:10px"><img src="icons/icon.svg" alt=""><b style="font-size:20px">Vibra</b><span class="pill">${T('version')} ${VERSION}</span></div>
@@ -597,7 +621,8 @@ async function fillStorage() {
 function renderMini() {
   const t = tr(P.state.current);
   const m = $('#mini');
-  if (!t || S.sel) { m.innerHTML = ''; return; }
+  if (S.sel) { renderSelBar(); return; }
+  if (!t) { m.innerHTML = ''; return; }
   m.innerHTML = `<div class="mini" data-a="openFull">${coverHTML(t)}
     <div class="tinfo"><div class="tt">${esc(t.title)}</div><div class="ts">${esc(artistOf(t))}</div></div>
     <button class="ibtn plain" data-a="toggle">${icon(P.state.playing ? 'pause' : 'play')}</button>
@@ -606,11 +631,10 @@ function renderMini() {
   updateTime();
 }
 function renderSelBar() {
-  $('.selbar')?.remove();
   if (!S.sel) return;
   const n = S.sel.size, dis = n ? '' : 'disabled';
   const ctxPl = S.stack[S.stack.length - 1]?.type === 'playlist' ? S.stack[S.stack.length - 1].id : '';
-  document.body.insertAdjacentHTML('beforeend', `<div class="selbar">
+  $('#mini').innerHTML = (`<div class="selbar">
     <button data-a="selPl" ${dis}>${icon('list')}<span>${T('addToPlaylist')}</span></button>
     <button data-a="selQueue" ${dis}>${icon('queue')}<span>${T('addToQueue')}</span></button>
     <button data-a="selFav" ${dis}>${icon('heart')}<span>${T('favorites')}</span></button>
@@ -805,17 +829,18 @@ function eqSheet() {
   const s = S.set;
   const pct = v => ((v + 12) / 24 * 100) + '%';
   const html = `<h3>${T('eq')}</h3>
-    ${!s.audioFx || (!P.hasGraph() && P.state.current && P.state.playing) ? `<div class="card" style="font-size:13.5px">${T('eqNoFx')}</div>` : ''}
+    <div class="card" style="font-size:13.5px">${T('eqNoFx')}</div>
     <label class="cell" style="padding:8px 0"><span class="lbl">${T('eqOn')}</span><span class="switch"><input type="checkbox" id="eqon" ${s.eqOn ? 'checked' : ''}><span></span></span></label>
     <div class="sec" style="margin-top:8px">${T('presets')}</div>
     <div class="toolbar" id="eqpr">${Object.keys(P.PRESETS).map(k => `<button class="chip ${s.eqPreset === k ? 'on' : ''}" data-p="${k}">${T('pr_' + k)}</button>`).join('')}</div>
     <div id="eqb">${P.BANDS.map((f, i) => `<div class="eqrow"><label>${f >= 1000 ? f / 1000 + 'k' : f}</label><input type="range" min="-12" max="12" step="0.5" value="${s.eq[i]}" data-b="${i}" style="--p:${pct(s.eq[i])}"><output>${s.eq[i] > 0 ? '+' : ''}${s.eq[i]}</output></div>`).join('')}</div>`;
   openSheet(html, sh => {
     const apply = () => { saveSet(); P.configure({ eqOn: s.eqOn, eq: s.eq }); };
-    $('#eqon', sh).onchange = e => { s.eqOn = e.target.checked; tap(); apply(); if (S.full) renderFull(); };
+    const needFx = () => { if (!s.audioFx) { s.audioFx = true; P.configure({ audioFx: true }); toast(T('fxOnNote'), { ms: 4500 }); } };
+    $('#eqon', sh).onchange = e => { s.eqOn = e.target.checked; if (s.eqOn) needFx(); tap(); apply(); if (S.full) renderFull(); };
     $('#eqpr', sh).onclick = e => {
       const b = e.target.closest('[data-p]'); if (!b) return;
-      s.eqPreset = b.dataset.p; s.eq = P.PRESETS[b.dataset.p].slice(); s.eqOn = true; tap();
+      s.eqPreset = b.dataset.p; s.eq = P.PRESETS[b.dataset.p].slice(); s.eqOn = true; needFx(); tap();
       $('#eqon', sh).checked = true;
       $$('#eqpr .chip', sh).forEach(c => c.classList.toggle('on', c === b));
       $$('#eqb input', sh).forEach((r, i) => { r.value = s.eq[i]; r.style.setProperty('--p', pct(s.eq[i])); r.nextElementSibling.textContent = (s.eq[i] > 0 ? '+' : '') + s.eq[i]; });
@@ -823,7 +848,7 @@ function eqSheet() {
     };
     $('#eqb', sh).oninput = e => {
       const r = e.target; if (!r.dataset.b) return;
-      const v = +r.value; s.eq[+r.dataset.b] = v; s.eqPreset = 'custom'; s.eqOn = true; $('#eqon', sh).checked = true;
+      const v = +r.value; s.eq[+r.dataset.b] = v; s.eqPreset = 'custom'; s.eqOn = true; needFx(); $('#eqon', sh).checked = true;
       $$('#eqpr .chip', sh).forEach(c => c.classList.remove('on'));
       r.style.setProperty('--p', pct(v)); r.nextElementSibling.textContent = (v > 0 ? '+' : '') + v;
       apply();
@@ -1100,7 +1125,7 @@ const A = {
   next: () => { tap(); P.next(); },
   prev: () => { tap(); P.prev(); },
   shuffle: () => { tap(); P.toggleShuffle(); S.set.shuffle = P.state.shuffle; saveSet(); },
-  repeat: () => { tap(); P.cycleRepeat(); S.set.repeat = P.state.repeat; saveSet(); },
+  repeat: () => { tap(); P.cycleRepeat(); S.set.repeat = P.state.repeat; saveSet(); toast(T('rp_' + P.state.repeat), { ms: 1200 }); },
   openFull: () => { tap(); openFull(); },
   closeFull: () => closeFull(),
   favCur: async () => { await toggleFav([P.state.current]); renderFull(); refreshRowsLight(); },
@@ -1157,6 +1182,8 @@ const A = {
       { icon: 'trash', label: T('deletePl'), danger: true, action: async () => { if (await confirmSheet(T('deletePlConfirm'))) { S.playlists = S.playlists.filter(x => x !== p); await db.del('playlists', p.id); S.stack.pop(); render(); } } },
     ], `<h3>${esc(p.name)}</h3>`);
   },
+  setSeg: d => setSetting(d.k, d.v),
+  bottomAuto: () => { S.set.bottomAdj = 0; saveSet(); fitScreen(); render(); },
   statsPeriod: d => { tap(); S.statsPeriod = d.p; render(); },
   resetStats: async () => { if (await confirmSheet(T('resetStatsConfirm'))) { await db.clear('plays'); for (const t of S.tracks.values()) { t.playCount = 0; t.lastPlayed = 0; await db.put('tracks', t); } statsCache = null; render(); } },
   // import
@@ -1246,21 +1273,35 @@ document.addEventListener('input', e => {
     $('#libwrap').innerHTML = listHTML('lib', list);
   }
   const k = e.target.dataset?.set;
+  if (k === 'bottomAdj') {
+    S.set.bottomAdj = +e.target.value; e.target.style.setProperty('--p', (S.set.bottomAdj + 50) + '%');
+    $('#badjval').textContent = (S.set.bottomAdj > 0 ? '+' : '') + S.set.bottomAdj + ' px'; saveSet(); fitScreen();
+  }
   if (k === 'fadeSec') {
     S.set.fadeSec = +e.target.value; e.target.style.setProperty('--p', (S.set.fadeSec - 0.3) / 4.7 * 100 + '%');
     $('#fadeval').textContent = S.set.fadeSec.toFixed(1) + ' s'; saveSet(); P.configure({ fadeSec: S.set.fadeSec });
   }
 });
 document.addEventListener('change', e => {
-  const k = e.target.dataset?.set; if (!k || k === 'fadeSec') return;
+  const k = e.target.dataset?.set; if (!k || k === 'fadeSec' || k === 'bottomAdj') return;
   const v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+  setSetting(k, v);
+});
+
+function setSetting(k, v) {
   S.set[k] = v; saveSet(); tap();
-  if (k === 'lang') { setLang(v); render(); }
+  if (k === 'lang') setLang(v);
   if (k === 'theme') applyTheme();
   if (k === 'haptics') setHaptics(v);
   if (k === 'fadeIn') P.configure({ fadeIn: v });
-  if (k === 'audioFx') toast(T('restartNeeded'));
-});
+  if (k === 'repeat') P.setRepeat(v);
+  if (k === 'audioFx') {
+    P.configure({ audioFx: v });
+    if (!v && P.hasGraph()) toast(T('restartNeeded'), { ms: 3500 });
+    if (v) toast(T('fxOnNote'), { ms: 4500 });
+  }
+  if (S.tab === 'settings') render();
+}
 
 // drag & drop files onto the app (desktop / iPad)
 document.addEventListener('dragover', e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
@@ -1269,6 +1310,7 @@ document.addEventListener('drop', e => { if (!e.dataTransfer?.files?.length || l
 // player events
 let lastCur = null;
 P.subscribe(kind => {
+  saveNow(kind !== 'time');
   if (kind === 'time') { updateTime(); return; }
   if (P.state.current !== lastCur) { lastCur = P.state.current; if (S.full) renderFull(); }
   else if (S.full) {
@@ -1285,7 +1327,36 @@ P.subscribe(kind => {
 });
 
 // ---------------- boot ----------------
+// iOS home-screen apps sometimes get a viewport shorter than the screen (blank strip at the
+// bottom, tab bar pushed up). Measure the gap and stretch the app over it; user can fine-tune.
+function fitScreen() {
+  const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  let gap = 0;
+  if (standalone) {
+    const land = innerWidth > innerHeight;
+    const sh = land ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
+    gap = sh - innerHeight;
+    if (gap < 0 || gap > 90) gap = 0;
+  }
+  document.documentElement.style.setProperty('--bfix', (gap + (S.set.bottomAdj || 0)) + 'px');
+}
+addEventListener('resize', fitScreen);
+addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
+
+// remember queue + position so nothing is lost when iOS closes the app
+let nowSaved = 0;
+function saveNow(force) {
+  if (!force && Date.now() - nowSaved < 3000) return;
+  nowSaved = Date.now();
+  const st = P.state;
+  if (!st.queue.length) { localStorage.removeItem('vibra.now'); return; }
+  localStorage.setItem('vibra.now', JSON.stringify({ queue: st.queue, index: st.index, t: P.el.currentTime || 0 }));
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(true); });
+addEventListener('pagehide', () => saveNow(true));
+
 async function boot() {
+  fitScreen();
   setLang(S.set.lang);
   applyTheme();
   setHaptics(S.set.haptics);
@@ -1297,8 +1368,20 @@ async function boot() {
     shuffle: S.set.shuffle, repeat: S.set.repeat,
   });
   render();
+  if (S.set.resume) {
+    try { const n = JSON.parse(localStorage.getItem('vibra.now') || 'null'); if (n?.queue?.length) await P.restore(n.queue, n.index, n.t); } catch {}
+  }
   try { if (navigator.storage?.persist && !(await navigator.storage.persisted())) navigator.storage.persist(); } catch {}
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    // a new version was installed → switch to it once (after saving the queue/position)
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded || P.state.playing) return;
+      reloaded = true; saveNow(true); location.reload();
+    });
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
+  }
 }
 window.addEventListener('hashchange', () => { if (location.hash.startsWith('#send')) location.reload(); });
 boot();

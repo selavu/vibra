@@ -1,5 +1,5 @@
 // Vibra service worker: app works fully offline after the first visit.
-const VERSION = 'vibra-v1.0.1';
+const VERSION = 'vibra-v1.1.0';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/util.js', 'js/db.js', 'js/i18n.js', 'js/player.js', 'js/haptics.js',
@@ -9,7 +9,7 @@ const SHELL = [
 const CDN = 'vibra-cdn';
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== VERSION && k !== CDN).map(k => caches.delete(k)))).then(() => self.clients.claim()));

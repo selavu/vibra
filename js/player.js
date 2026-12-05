@@ -17,6 +17,9 @@ export const PRESETS = {
   night:      [-2, -1, 0, 1, 2, 2, 1, 0, -2, -4],
 };
 
+// Tell iOS this is music playback: keeps playing in background / with the silent switch on.
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+
 const audio = new Audio();
 audio.preload = 'auto';
 audio.setAttribute('playsinline', '');
@@ -127,7 +130,7 @@ async function load(i, autoplay = true) {
 export async function play(fade = true) {
   if (!state.current) return;
   ensureGraph();
-  if (ctx && ctx.state !== 'running') { try { await ctx.resume(); } catch {} }
+  if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   const resuming = fade && cfg.fadeIn && audio.currentTime > 0.5;
   if (resuming) fadeTo(0, 0);
   else fadeTo(1, 0);
@@ -186,6 +189,18 @@ export function prev() {
   return load(state.index - 1);
 }
 export function jump(i) { return load(i); }
+// Restore the last queue/position after the app was closed (paused, no autoplay).
+export async function restore(queue, index, t) {
+  const q = queue.filter(id => getTrack(id));
+  if (!q.length) return;
+  state.queue = q; state.original = q.slice();
+  await load(clampIdx(index, q.length), false);
+  if (t > 0) {
+    const set = () => { try { audio.currentTime = t; lastT = t; emit('time'); } catch {} };
+    audio.readyState >= 1 ? set() : audio.addEventListener('loadedmetadata', set, { once: true });
+  }
+}
+const clampIdx = (i, n) => Math.max(0, Math.min(n - 1, i | 0));
 export function toggleShuffle() {
   state.shuffle = !state.shuffle;
   const cur = state.current;
@@ -201,6 +216,7 @@ export function toggleShuffle() {
   }
   emit();
 }
+export function setRepeat(v) { state.repeat = v; emit(); }
 export function cycleRepeat() {
   state.repeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
   emit();
