@@ -307,3 +307,4 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px;
 }
 [data-theme="mono"] .logo img { filter: grayscale(1); }
 [data-theme="mono"] .trow.on .tt { text-decoration: underline; text-underline-offset: 3px; }
+.empty .btn svg.i { width: 22px; height: 22px; margin: 0; stroke-width: 2; color: inherit; }
