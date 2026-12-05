@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -532,11 +532,22 @@ function statsView() {
 
 // ----- import -----
 function importView() {
+  const hist = JSON.parse(localStorage.getItem('vibra.heard') || '[]');
   return `<div class="hdr"><h1>${T('import')}</h1></div>
+  <div class="card shazam-card">
+    <h3>${icon('shazam')} ${T('recTitle')}</h3><p>${T('recSub')}</p>
+    <button class="btn primary block" data-a="recMic" id="recbtn">${icon('mic')} ${T('recListen')}</button>
+    ${hist.length ? `<div class="sec" style="margin:14px 0 4px">${T('recHistory')}</div>${hist.slice(0, 8).map((h, i) => `<button class="rank" data-a="recShow" data-i="${i}" style="width:100%;text-align:left">${h.art ? `<div class="cov"><img src="${esc(h.art)}" alt=""></div>` : `<div class="cov" style="background:${gradFor(h.title)}">${icon('music')}</div>`}<div class="tinfo"><div class="tt">${esc(h.title)}</div><div class="ts">${esc(h.artist)}</div></div></button>`).join('')}` : ''}
+  </div>
   <div class="card">
-    <h3>${icon('tiktok')} ${T('imp_tiktok')}</h3><p>${T('imp_tiktokSub')}</p>
-    <div style="display:flex;gap:8px;margin-bottom:10px"><input class="tinput" id="tkurl" placeholder="${T('tiktokPh')}" inputmode="url" autocomplete="off"><button class="btn" data-a="pasteTk">${T('paste')}</button></div>
-    <button class="btn primary block" data-a="tiktok">${icon('wave')} ${T('extract')}</button>
+    <h3>${icon('link')} ${T('imp_link')}</h3><p>${T('imp_linkSub')}</p>
+    <div style="display:flex;gap:8px;margin-bottom:10px"><input class="tinput" id="tkurl" placeholder="${T('linkPh')}" inputmode="url" autocomplete="off"><button class="btn" data-a="pasteTk">${T('paste')}</button></div>
+    <button class="btn primary block" data-a="linkGo">${icon('wave')} ${T('extract')}</button>
+    <div class="muted" style="font-size:12.5px;margin-top:8px">${icon('tiktok')} TikTok · ${icon('video')} YouTube · Instagram${S.set.cobalt ? ' ✓' : ` — ${T('needServer')}`} · mp3/m4a</div>
+  </div>
+  <div class="card">
+    <h3>${icon('mic')} ${T('podcasts')}</h3><p>${T('podcastsSub')}</p>
+    <div style="display:flex;gap:8px"><input class="tinput" id="pdq" placeholder="${T('podcastPh')}" autocomplete="off" enterkeyhint="search"><button class="btn" data-a="podSearch">${icon('search')}</button></div>
   </div>
   <div class="card"><h3>${icon('folder')} ${T('imp_files')}</h3><p>${T('imp_filesSub')}</p>
     <button class="btn primary block" data-a="impFiles">${icon('file')} ${T('chooseFiles')}</button></div>
@@ -546,13 +557,163 @@ function importView() {
     <button class="btn primary block" data-a="receive">${icon('receive')} ${T('receive')}</button></div>
   <div class="card"><h3>${icon('phone')} ${T('imp_dev')}</h3><p>${T('imp_devSub')}</p>
     <div class="row2"><button class="btn primary" data-a="receive">${icon('receive')} ${T('receive')}</button><button class="btn" data-a="sendLib">${icon('send')} ${T('sendTo')}</button></div></div>
-  <div class="card"><h3>${icon('link')} ${T('imp_url')}</h3><p>${T('imp_urlSub')}</p>
-    <div style="display:flex;gap:8px"><input class="tinput" id="dlurl" placeholder="https://…/song.mp3" inputmode="url" autocomplete="off"><button class="btn" data-a="dlUrl">${T('download')}</button></div></div>
   <div class="card"><h3>${icon('list')} ${T('imp_bundle')}</h3><p>${T('imp_bundleSub')}</p>
     <button class="btn block" data-a="impBundle">${icon('file')} ${T('chooseFile')}</button></div>
-  <div class="card"><h3>${icon('apple')} ${T('imp_am')}</h3><p style="margin:0">${T('amText')}</p></div>
-  <div class="card"><h3>${icon('shazam')} ${T('imp_shazam')}</h3><p>${T('shazamText')}</p>
-    <a class="btn block" href="shazam://" style="text-decoration:none">${icon('shazam')} ${T('openShazam')}</a></div>`;
+  <div class="card"><h3>${icon('apple')} ${T('imp_am')}</h3><p style="margin:0">${T('amText')}</p></div>`;
+}
+
+// ----- recognition (Shazam-like) -----
+let recBusy = false;
+function saveHeard(r) {
+  const h = JSON.parse(localStorage.getItem('vibra.heard') || '[]').filter(x => !(x.title === r.title && x.artist === r.artist));
+  h.unshift({ ...r, at: Date.now() });
+  localStorage.setItem('vibra.heard', JSON.stringify(h.slice(0, 30)));
+}
+function recErr(e) {
+  if (e?.name === 'NotAllowedError') return T('micDenied');
+  if (e?.code === 901 || e?.code === 902 || /limit|token/i.test(e?.message || '')) return T('recLimit');
+  return T('recFail') + (e?.message ? ': ' + e.message : '');
+}
+function recResultSheet(r, track) {
+  openSheet(`<div style="text-align:center">
+      ${r.art ? `<img src="${esc(r.art)}" alt="" style="width:200px;height:200px;border-radius:18px;box-shadow:0 12px 40px rgba(0,0,0,.4);object-fit:cover">` : `<div class="cov" style="width:200px;height:200px;margin:0 auto;border-radius:18px;background:${gradFor(r.title)}">${icon('music')}</div>`}
+      <div style="font-size:22px;font-weight:800;margin-top:14px">${esc(r.title)}</div>
+      <div class="muted" style="font-size:16px">${esc(r.artist)}${r.album ? ' — ' + esc(r.album) : ''}</div>
+      ${r.release ? `<div class="muted" style="font-size:13px;margin-top:2px">${esc(r.release)}</div>` : ''}
+    </div><div style="height:16px"></div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      ${track ? `<button class="btn primary" id="rapply">${icon('check')} ${T('recApply')}</button>` : ''}
+      ${r.link ? `<a class="btn ${track ? '' : 'primary'}" href="${esc(r.link)}" target="_blank" rel="noopener" style="text-decoration:none">${icon('link')} ${T('recOpen')}</a>` : ''}
+      <button class="btn" id="rcopy">${icon('share')} ${T('share')}</button>
+    </div>`, (sh, close) => {
+    $('#rcopy', sh).onclick = async () => { const text = `${r.artist} — ${r.title}${r.link ? '\n' + r.link : ''}`; try { await navigator.share({ text }); } catch { try { await navigator.clipboard.writeText(text); toast('✓'); } catch {} } };
+    if (track) $('#rapply', sh).onclick = async () => {
+      track.title = r.title; track.artist = r.artist; if (r.album) track.album = r.album;
+      if (r.art && !track.cover) { try { const c = await fetch(r.art); if (c.ok) { const { squareImage } = await import('./meta.js'); track.cover = await squareImage(await c.blob()); } } catch {} }
+      await saveTrack(track); close(); tap(); toast('✓ ' + r.title);
+      if (P.state.current === track.id) P.updateSession();
+      render(); autoLyrics([track]);
+    };
+  });
+}
+function keySheet(after) {
+  openSheet(`<h3>${T('recTitle')}</h3>
+    <p class="muted" style="font-size:14px">${T('keyText')}</p>
+    <a class="btn block" href="https://dashboard.audd.io/" target="_blank" rel="noopener" style="text-decoration:none;margin-bottom:12px">${icon('link')} ${T('keyGet')}</a>
+    <label class="field"><span>${T('auddKey')}</span><input id="adkey" value="${esc(S.set.auddToken || '')}" autocomplete="off"></label>
+    <button class="btn primary block" id="adsave">${T('save')}</button>`, (sh, close) => {
+    $('#adsave', sh).onclick = () => { const v = $('#adkey', sh).value.trim(); if (!v) return; S.set.auddToken = v; saveSet(); close(); after?.(); };
+  });
+}
+async function recMic() {
+  if (recBusy) return;
+  if (!S.set.auddToken) { keySheet(); return; }
+  if (!online()) { toast(T('offline')); return; }
+  recBusy = true; tap('medium');
+  const btn = () => $('#recbtn');
+  const setBtn = (html, p) => { const b = btn(); if (b) { b.innerHTML = html; b.style.background = p != null ? `linear-gradient(90deg, var(--accent) ${p * 100}%, var(--bg3) ${p * 100}%)` : ''; } };
+  const tst = toast(T('recListening'), { progress: 0 });
+  try {
+    const { recordMic, recognize } = await import('./recognize.js');
+    const blob = await recordMic(10, p => { tst.update(T('recListening'), p); setBtn(`${icon('mic')} ${T('recListening')}`, p); });
+    tst.update(T('recSearching'), null); setBtn(`${icon('search')} ${T('recSearching')}`);
+    const r = await recognize(blob, S.set.auddToken);
+    if (!r) { tst.close(T('recNone'), 3000); return; }
+    tst.close(); tap('heavy'); saveHeard(r); render(); recResultSheet(r);
+  } catch (e) { console.warn(e); tst.close(recErr(e), 4000); }
+  finally { recBusy = false; setBtn(`${icon('mic')} ${T('recListen')}`); }
+}
+async function recTrack(id) {
+  if (recBusy) return;
+  if (!S.set.auddToken) { keySheet(() => recTrack(id)); return; }
+  if (!online()) { toast(T('offline')); return; }
+  recBusy = true;
+  const t = tr(id);
+  const tst = toast(T('recSearching'), { progress: 0.3 });
+  try {
+    const { clipFromTrack, recognize } = await import('./recognize.js');
+    const clip = await clipFromTrack(await db.blob(id));
+    tst.update(T('recSearching'), 0.7);
+    const r = await recognize(clip, S.set.auddToken);
+    if (!r) { tst.close(T('recNone'), 3000); return; }
+    tst.close(); saveHeard(r); recResultSheet(r, t);
+  } catch (e) { console.warn(e); tst.close(recErr(e), 4000); }
+  finally { recBusy = false; }
+}
+
+// ----- podcasts -----
+async function podcastSearch(q) {
+  if (!q) return;
+  if (!online()) { toast(T('offline')); return; }
+  const { searchPodcasts } = await import('./importers.js');
+  const tst = toast(T('searching'));
+  let list = [];
+  try { list = await searchPodcasts(q); } catch {}
+  tst.close();
+  if (!list.length) { toast(T('nothingFound')); return; }
+  openSheet(`<h3>${T('podcasts')}</h3>${list.map((p, i) => `<button class="rank" data-pi="${i}" style="width:100%;text-align:left"><div class="cov"><img src="${esc(p.art)}" alt=""></div><div class="tinfo"><div class="tt">${esc(p.name)}</div><div class="ts">${esc(p.author)}${p.count ? ' · ' + p.count : ''}</div></div>${icon('right', 'chev')}</button>`).join('')}`, (sh, close) => {
+    sh.addEventListener('click', e => { const b = e.target.closest('[data-pi]'); if (!b) return; tap(); close(); podcastShow(list[+b.dataset.pi]); });
+  });
+}
+async function podcastShow(show) {
+  const { podcastEpisodes, downloadEpisode } = await import('./importers.js');
+  const tst = toast(T('searching'));
+  let eps = [];
+  try { eps = await podcastEpisodes(show.feed, show.id); } catch (e) { tst.close(T('importFail') + ': ' + (e.message || ''), 3500); return; }
+  tst.close();
+  const lang = getLang();
+  openSheet(`<div class="head"><div class="cov" style="width:64px;height:64px"><img src="${esc(show.art)}" alt=""></div><div class="tinfo"><div class="tt" style="white-space:normal">${esc(show.name)}</div><div class="ts">${esc(show.author)} · ${eps.length}</div></div></div>
+    ${eps.slice(0, 100).map((ep, i) => `<div class="res"><div class="tt" style="white-space:normal">${esc(ep.title)}</div>
+      <div class="ts">${ep.date ? new Date(ep.date).toLocaleDateString(lang, { day: 'numeric', month: 'short', year: 'numeric' }) : ''}${ep.duration ? ' · ' + fmtTime(ep.duration) : ''}${ep.size ? ' · ' + fmtSize(ep.size) : ''}</div>
+      ${ep.desc ? `<div class="muted" style="font-size:13px;margin:5px 0;max-height:2.7em;overflow:hidden">${esc(ep.desc)}</div>` : ''}
+      <button class="btn primary" data-ei="${i}" style="height:36px;margin-top:4px">${icon('download')} ${T('download')}</button></div>`).join('')}`, sh => {
+    sh.addEventListener('click', async e => {
+      const b = e.target.closest('[data-ei]'); if (!b || b.disabled) return;
+      b.disabled = true; tap();
+      const ep = eps[+b.dataset.ei];
+      const t2 = toast(ep.title, { progress: 0 });
+      try {
+        const item = await downloadEpisode(ep, show, (p, got) => t2.update(`${ep.title} · ${fmtSize(got)}`, p));
+        await addItems([item]); t2.close('✓ ' + ep.title); b.innerHTML = icon('check') + ' ' + T('done');
+      } catch (err) { console.warn(err); t2.close(T('importFail') + ': ' + (err.message || ''), 3500); b.disabled = false; }
+    });
+  });
+}
+
+// ----- links (TikTok / YouTube / Instagram / direct) -----
+async function importLink(raw) {
+  const m = (raw || '').match(/https?:\/\/\S+/);
+  const url = m ? m[0].replace(/[)\]}>,.]+$/, '') : (raw || '').trim();
+  if (!/^https?:\/\//.test(url)) { toast(T('linkBad')); return; }
+  if (!online()) { toast(T('offline')); return; }
+  const I = await import('./importers.js');
+  if ((I.isYouTube(url) || I.isInstagram(url)) && !S.set.cobalt) { serverSheet(); return; }
+  tap();
+  const tst = toast(T('tiktokFetching'), { progress: 0.15 });
+  const onStatus = s => tst.update(s === 'fetch' ? T('tiktokFetching') : T('tiktokDownloading'), s === 'fetch' ? 0.25 : 0.6);
+  try {
+    let item;
+    if (I.isTikTok(url)) item = await I.fetchTikTok(url, onStatus);
+    else if (I.isYouTube(url) || I.isInstagram(url)) item = await I.fetchViaCobalt(S.set.cobalt, url, onStatus, S.set.cobaltKey);
+    else item = await I.fetchUrl(url);
+    await addItems([item]);
+    const inp = $('#tkurl'); if (inp) inp.value = '';
+    tst.close(`✓ ${item.track.title}`); tap('heavy');
+  } catch (e) {
+    console.warn(e);
+    const why = e.step === 'api' ? T('errApi') : e.step === 'download' ? T('errDownload') : e.step === 'server' ? T('needServer') : (e.message || '');
+    tst.close(`${T('importFail')}: ${why}${e.message && e.step ? ` (${e.message})` : ''}`, 6000);
+  }
+}
+function serverSheet() {
+  openSheet(`<h3>YouTube · Instagram</h3>
+    <p class="muted" style="font-size:14px">${T('serverText')}</p>
+    <div class="card" style="font-size:14px"><b>${T('serverWorkaround')}</b><br>${T('serverWorkaroundText')}</div>
+    <label class="field"><span>${T('serverUrl')}</span><input id="cburl" placeholder="https://cobalt.example.com" value="${esc(S.set.cobalt || '')}" inputmode="url" autocomplete="off"></label>
+    <label class="field"><span>${T('serverKey')}</span><input id="cbkey" value="${esc(S.set.cobaltKey || '')}" autocomplete="off"></label>
+    <button class="btn primary block" id="cbsave">${T('save')}</button>`, (sh, close) => {
+    $('#cbsave', sh).onclick = () => { S.set.cobalt = $('#cburl', sh).value.trim(); S.set.cobaltKey = $('#cbkey', sh).value.trim(); saveSet(); close(); render(); };
+  });
 }
 
 // ----- settings -----
@@ -591,13 +752,18 @@ function settingsView() {
   <div class="sec">${T('screenSec')}</div>
   <div class="group">
     <div class="cell col"><div class="row"><span class="ico">${icon('phone')}</span><span class="lbl">${T('bottomAdj')}<div class="muted sub">${T('bottomAdjSub')}</div></span><span class="val" id="badjval">${st.bottomAdj > 0 ? '+' : ''}${st.bottomAdj} px</span></div>
-      <input type="range" min="-50" max="50" step="1" value="${st.bottomAdj}" data-set="bottomAdj" style="--p:${(st.bottomAdj + 50)}%">
+      <input type="range" min="-40" max="40" step="1" value="${st.bottomAdj}" data-set="bottomAdj" style="--p:${(st.bottomAdj + 40) / 80 * 100}%">
       <button class="chip" data-a="bottomAuto" style="align-self:flex-start">${T('auto')}</button></div>
   </div>
   <div class="sec">${T('lyricsSec')}</div>
   <div class="group">
     ${sw('autoLyrics', T('autoLyrics'), 'lyrics', T('autoLyricsSub'))}
     <label class="cell"><span class="ico">${icon('mic')}</span><span class="lbl">${T('aiLang')}</span>${sel('aiLang', AI_LANGS)}</label>
+  </div>
+  <div class="sec">${T('servicesSec')}</div>
+  <div class="group">
+    <label class="cell col"><div class="row"><span class="ico">${icon('shazam')}</span><span class="lbl">${T('auddKey')}<div class="muted sub">${T('auddKeySub')}</div></span></div><input class="tinput" data-set="auddToken" value="${esc(st.auddToken || '')}" placeholder="API token" autocomplete="off"></label>
+    <button class="cell" data-a="serverSheet"><span class="ico">${icon('video')}</span><span class="lbl">YouTube · Instagram<div class="muted sub">${st.cobalt ? esc(st.cobalt) : T('needServer')}</div></span>${icon('right', 'chev')}</button>
     <label class="cell"><span class="ico">${icon('ai')}</span><span class="lbl">${T('whisperModel')}</span>${sel('whisper', [['Xenova/whisper-tiny', T('wm_tiny')], ['Xenova/whisper-base', T('wm_base')], ['Xenova/whisper-small', T('wm_small')]])}</label>
   </div>
   <div class="sec">${T('storage')}</div>
@@ -739,6 +905,7 @@ async function trackMenu(id, ctxPl) {
     { icon: 'list', label: T('addToPlaylist'), action: () => addToPlaylistSheet([id]) },
     { icon: t.favorite ? 'heartf' : 'heart', label: t.favorite ? T('unfavorite') : T('favorite'), action: async () => { await toggleFav([id]); render(); } },
     { icon: 'lyrics', label: T('lyricsT'), action: () => lyricsSheet(id) },
+    { icon: 'shazam', label: T('recTrack'), action: () => recTrack(id) },
     { icon: 'edit', label: T('edit'), action: () => editSheet(id) },
     { icon: 'share', label: T('share'), action: () => shareTracks([id]) },
     { icon: 'info', label: T('info'), action: () => infoSheet(id) },
@@ -1183,10 +1350,19 @@ const A = {
     ], `<h3>${esc(p.name)}</h3>`);
   },
   setSeg: d => setSetting(d.k, d.v),
+  serverSheet: () => serverSheet(),
   bottomAuto: () => { S.set.bottomAdj = 0; saveSet(); fitScreen(); render(); },
   statsPeriod: d => { tap(); S.statsPeriod = d.p; render(); },
   resetStats: async () => { if (await confirmSheet(T('resetStatsConfirm'))) { await db.clear('plays'); for (const t of S.tracks.values()) { t.playCount = 0; t.lastPlayed = 0; await db.put('tracks', t); } statsCache = null; render(); } },
   // import
+  recMic: () => recMic(),
+  recShow: d => { const h = JSON.parse(localStorage.getItem('vibra.heard') || '[]')[+d.i]; if (h) recResultSheet(h); },
+  linkGo: async () => {
+    const inp = $('#tkurl'); let v = inp.value.trim();
+    if (!v) { try { v = (await navigator.clipboard.readText()).trim(); inp.value = v; } catch {} }
+    importLink(v);
+  },
+  podSearch: () => podcastSearch($('#pdq')?.value.trim()),
   pasteTk: async () => { try { $('#tkurl').value = (await navigator.clipboard.readText()).trim(); } catch {} },
   tiktok: async () => {
     const inp = $('#tkurl'); let url = inp.value.trim();
@@ -1266,6 +1442,11 @@ document.addEventListener('pointermove', e => { if (lpTimer && lpStart && Math.h
 ['pointerup', 'pointercancel'].forEach(ev => document.addEventListener(ev, () => { clearTimeout(lpTimer); lpTimer = null; setTimeout(() => { suppressClick = false; }, 350); }));
 document.addEventListener('contextmenu', e => { if (e.target.closest('.trow')) e.preventDefault(); });
 
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  if (e.target.id === 'pdq') { e.preventDefault(); e.target.blur(); podcastSearch(e.target.value.trim()); }
+  if (e.target.id === 'tkurl') { e.preventDefault(); e.target.blur(); importLink(e.target.value); }
+});
 document.addEventListener('input', e => {
   if (e.target.id === 'q') {
     S.q = e.target.value;
@@ -1274,7 +1455,7 @@ document.addEventListener('input', e => {
   }
   const k = e.target.dataset?.set;
   if (k === 'bottomAdj') {
-    S.set.bottomAdj = +e.target.value; e.target.style.setProperty('--p', (S.set.bottomAdj + 50) + '%');
+    S.set.bottomAdj = +e.target.value; e.target.style.setProperty('--p', (S.set.bottomAdj + 40) / 80 * 100 + '%');
     $('#badjval').textContent = (S.set.bottomAdj > 0 ? '+' : '') + S.set.bottomAdj + ' px'; saveSet(); fitScreen();
   }
   if (k === 'fadeSec') {
@@ -1327,18 +1508,24 @@ P.subscribe(kind => {
 });
 
 // ---------------- boot ----------------
-// iOS home-screen apps sometimes get a viewport shorter than the screen (blank strip at the
-// bottom, tab bar pushed up). Measure the gap and stretch the app over it; user can fine-tune.
+// iOS 26 home-screen apps: the visible area can end above the screen bottom (an unrendered
+// strip where the home indicator is). Then the safe-area padding is counted twice and the
+// tab bar floats up. Detect the cut and drop that padding; the user can fine-tune in Settings.
 function fitScreen() {
   const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
-  let gap = 0;
+  let cut = 0;
   if (standalone) {
     const land = innerWidth > innerHeight;
     const sh = land ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
-    gap = sh - innerHeight;
-    if (gap < 0 || gap > 90) gap = 0;
+    cut = sh - innerHeight;
+    if (cut < 0 || cut > 90) cut = 0;
   }
-  document.documentElement.style.setProperty('--bfix', (gap + (S.set.bottomAdj || 0)) + 'px');
+  let probe = document.getElementById('safeprobe');
+  if (!probe) { probe = document.createElement('div'); probe.id = 'safeprobe'; probe.style.cssText = 'position:fixed;left:-9px;width:1px;height:0;visibility:hidden;padding-bottom:env(safe-area-inset-bottom,0px)'; document.body.appendChild(probe); }
+  const safe = parseFloat(getComputedStyle(probe).paddingBottom) || 0;
+  // when iOS already cut off the bottom, remove the safe-area padding (it is outside the visible area)
+  const auto = cut > 0 ? -Math.min(safe, cut) : 0;
+  document.documentElement.style.setProperty('--badj', (auto + (S.set.bottomAdj || 0)) + 'px');
 }
 addEventListener('resize', fitScreen);
 addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
