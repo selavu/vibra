@@ -96,7 +96,16 @@ function fetchT(url, opts = {}, ms = 15000) {
   return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(t));
 }
 
-export async function fetchTikTok(url, onStatus) {
+// Songs taken from a video link say where they came from: "TT · …" (TikTok), "YT · …" (YouTube).
+export function markSource(item, tag) {
+  const t = item.track;
+  const clean = (t.title || '').replace(/^(TT|YT)\s*·\s*/i, '').trim();
+  t.title = `${tag} · ${clean || (tag === 'TT' ? 'TikTok' : 'YouTube')}`;
+  return item;
+}
+
+export async function fetchTikTok(url, onStatus) { return markSource(await tiktokItem(url, onStatus), 'TT'); }
+async function tiktokItem(url, onStatus) {
   url = url.trim();
   onStatus?.('fetch');
   const idFromUrl = (url.match(/\/(?:video|photo)\/(\d{8,})/) || [])[1];
@@ -116,14 +125,14 @@ export async function fetchTikTok(url, onStatus) {
     if (blob) { type = 'video/mp4'; fileExt = 'mp4'; }
   }
   if (!blob) return fetchViaCobalt(url, onStatus);
+  // the video's own description and picture (not the sound's): it's the video the user saved
   const caption = (d?.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim();
-  const isOriginal = !d || mi.original || /original sound|оригинальный звук|son original|sonido original/i.test(mi.title || '');
   let cover = null;
-  for (const u of (isOriginal ? [d?.cover, d?.origin_cover, mi.cover] : [mi.cover, d?.cover]).filter(Boolean)) {
-    try { const c = await fetch(u); if (c.ok) { cover = await c.blob(); break; } } catch {}
+  for (const u of [d?.cover, d?.origin_cover, mi.cover].filter(Boolean)) {
+    try { const c = await fetchT(u, {}, 10000); if (c.ok) { const b = await c.blob(); if (b.size > 1000 && /^image/.test(b.type || 'image/')) { cover = b; break; } } } catch {}
   }
-  const title = isOriginal ? (caption.slice(0, 80) || mi.title || 'TikTok ' + (id || '')) : (mi.title || caption || 'TikTok');
-  const artist = isOriginal ? (d?.author?.nickname || mi.author || '') : (mi.author || '');
+  const title = caption.slice(0, 80) || mi.title || 'TikTok ' + (id || '');
+  const artist = d?.author?.nickname || mi.author || '';
   const file = new Blob([blob], { type });
   return makeTrack(file, {
     source: 'tiktok',

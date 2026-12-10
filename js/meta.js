@@ -278,20 +278,26 @@ export async function mp3Fix(blob) {
   const be = i => ((u[i] << 24) | (u[i + 1] << 16) | (u[i + 2] << 8) | u[i + 3]) >>> 0;
   const told = vbri ? be(f0 + 50) : hasHead && (be(tagAt + 4) & 1) ? be(tagAt + 8) : 0;
   const cbr = audio.every(f => f[2] === audio[0][2]);
-  if (hasHead && Math.abs(told - audio.length) <= Math.max(3, audio.length * 0.01)) return { dur, blob: null };
+  // a VBR file needs the seek table (TOC): without it iPhone reads the file from the start on every seek
+  const hasToc = vbri || (hasHead && (be(tagAt + 4) & 4));
+  if (hasHead && Math.abs(told - audio.length) <= Math.max(3, audio.length * 0.01) && (cbr || hasToc)) return { dur, blob: null };
   if (!hasHead && cbr) return { dur, blob: null };
   const type = 'audio/mpeg';
   if (cbr) return { dur, blob: new Blob([blob.slice(0, f0), blob.slice(f0 + l0)], { type }) };
-  // VBR: write a fresh Xing frame (frame count + byte count) using the first audio frame's header
+  // VBR: write a fresh Xing frame (frame count, byte count, seek table) using the first audio frame's header
   const a0 = audio[0][0];
   let len = 0, hb = 0;
-  for (let b = 1; b < 15 && len < side + 4 + 16; b++) { hb = b; len = Math.floor((ver0 === 3 ? 144 : 72) * (ver0 === 3 ? B1 : B2)[b] * 1000 / rate); }
+  for (let b = 1; b < 15 && len < side + 4 + 120; b++) { hb = b; len = Math.floor((ver0 === 3 ? 144 : 72) * (ver0 === 3 ? B1 : B2)[b] * 1000 / rate); }
   const x = new Uint8Array(len);
   x[0] = u[a0]; x[1] = u[a0 + 1] | 1; x[2] = (hb << 4) | (u[a0 + 2] & 0x0C); x[3] = u[a0 + 3];
   const bytes = n - a0 + len;
-  x.set([0x58, 0x69, 0x6E, 0x67, 0, 0, 0, 3], 4 + side);
+  x.set([0x58, 0x69, 0x6E, 0x67, 0, 0, 0, 7], 4 + side);
   const w = (o, v) => { x[o] = v >>> 24; x[o + 1] = (v >>> 16) & 255; x[o + 2] = (v >>> 8) & 255; x[o + 3] = v & 255; };
   w(4 + side + 8, audio.length); w(4 + side + 12, bytes);
+  for (let i = 0; i < 100; i++) {
+    const f = audio[Math.min(audio.length - 1, Math.floor(audio.length * i / 100))];
+    x[4 + side + 16 + i] = Math.min(255, Math.floor(256 * (f[0] - a0 + len) / bytes));
+  }
   return { dur, blob: new Blob([blob.slice(0, hasHead ? f0 : a0), x, blob.slice(a0)], { type }) };
 }
 
@@ -340,4 +346,107 @@ export async function mp4Dur(blob) {
   if (sidx) return sidx;
   if (frag && trunSum && scale) return trunSum / scale;
   return scale ? mdhd / scale : 0;
+}
+
+// YouTube audio comes as "fragmented" MP4 (many small pieces, no index of where each moment is). iPhone
+// seeks in such a file slowly and can misread its length. Repack it into a plain MP4 with one full sample
+// table (exact length, instant seeking). Returns a new blob, or null when the file is not fragmented.
+export async function mp4Flat(blob) {
+  const buf = new Uint8Array(await blob.arrayBuffer()), v = new DataView(buf.buffer), n = buf.length;
+  const u32 = o => v.getUint32(o), typ = o => String.fromCharCode(buf[o], buf[o + 1], buf[o + 2], buf[o + 3]);
+  const boxes = (a, b) => {
+    const out = [];
+    for (let p = a; p + 8 <= b;) {
+      let size = u32(p), hdr = 8;
+      if (size === 1) { size = u32(p + 8) * 4294967296 + u32(p + 12); hdr = 16; } else if (size === 0) size = b - p;
+      if (size < 8 || p + size > b) break;
+      out.push({ t: typ(p + 4), p, c: p + hdr, e: p + size });
+      p += size;
+    }
+    return out;
+  };
+  const find = (list, t) => list.find(x => x.t === t);
+  const top = boxes(0, n);
+  const moov = find(top, 'moov');
+  if (!moov || !top.some(x => x.t === 'moof')) return null;
+  const mk = boxes(moov.c, moov.e);
+  const traks = mk.filter(x => x.t === 'trak');
+  if (traks.length !== 1) return null;
+  const trak = boxes(traks[0].c, traks[0].e), mdia = find(trak, 'mdia');
+  if (!mdia) return null;
+  const md = boxes(mdia.c, mdia.e), mdhd = find(md, 'mdhd'), hdlr = find(md, 'hdlr'), minf = find(md, 'minf');
+  if (!mdhd || !hdlr || !minf || typ(hdlr.c + 8) !== 'soun') return null;
+  const mi = boxes(minf.c, minf.e), stbl = find(mi, 'stbl');
+  const stsd = stbl && find(boxes(stbl.c, stbl.e), 'stsd');
+  if (!stsd) return null;
+  const mver = buf[mdhd.c];
+  const scale = mver === 1 ? u32(mdhd.c + 20) : u32(mdhd.c + 12);
+  const lang = mver === 1 ? v.getUint16(mdhd.c + 32) : v.getUint16(mdhd.c + 20);
+  let trexDur = 0, trexSize = 0;
+  const mvex = find(mk, 'mvex'), trex = mvex && find(boxes(mvex.c, mvex.e), 'trex');
+  if (trex) { trexDur = u32(trex.c + 12); trexSize = u32(trex.c + 16); }
+  // every sample: where its bytes are, how big, how long
+  const offs = [], sizes = [], durs = [];
+  for (const moof of top.filter(x => x.t === 'moof')) {
+    for (const traf of boxes(moof.c, moof.e).filter(x => x.t === 'traf')) {
+      const tb = boxes(traf.c, traf.e), tfhd = find(tb, 'tfhd');
+      if (!tfhd) return null;
+      const fl = u32(tfhd.c) & 0xffffff; let q = tfhd.c + 8;
+      let base = moof.p, dDur = trexDur, dSize = trexSize;
+      if (fl & 1) { base = u32(q) * 4294967296 + u32(q + 4); q += 8; }
+      if (fl & 2) q += 4;
+      if (fl & 8) { dDur = u32(q); q += 4; }
+      if (fl & 0x10) { dSize = u32(q); q += 4; }
+      let next = base;
+      for (const trun of tb.filter(x => x.t === 'trun')) {
+        const tf = u32(trun.c) & 0xffffff, cnt = u32(trun.c + 4); let r = trun.c + 8;
+        let at = next;
+        if (tf & 1) { at = base + v.getInt32(r); r += 4; }
+        if (tf & 4) r += 4;
+        for (let i = 0; i < cnt; i++) {
+          let d = dDur, s = dSize;
+          if (tf & 0x100) { d = u32(r); r += 4; }
+          if (tf & 0x200) { s = u32(r); r += 4; }
+          if (tf & 0x400) r += 4;
+          if (tf & 0x800) r += 4;
+          if (at + s > n) return null;
+          offs.push(at); sizes.push(s); durs.push(d); at += s;
+        }
+        next = at;
+      }
+    }
+  }
+  if (offs.length < 10 || !scale) return null;
+  // write the plain file: ftyp, moov (full sample table, one chunk), mdat
+  const be = x => [x >>> 24, (x >>> 16) & 255, (x >>> 8) & 255, x & 255];
+  const cat = parts => { const len = parts.reduce((a, x) => a + x.length, 0), o = new Uint8Array(len); let p = 0; for (const x of parts) { o.set(x, p); p += x.length; } return o; };
+  const box = (t, ...parts) => { const body = cat(parts.map(x => x instanceof Uint8Array ? x : new Uint8Array(x))); return cat([new Uint8Array([...be(body.length + 8), ...[...t].map(c => c.charCodeAt(0))]), body]); };
+  const full = (t, ver, flags, ...parts) => box(t, [ver, (flags >> 16) & 255, (flags >> 8) & 255, flags & 255], ...parts);
+  const total = durs.reduce((a, x) => a + x, 0);
+  if (total > 0xffffffff) return null;
+  const matrix = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000].flatMap(be);
+  const stts = []; for (const d of durs) { const l = stts[stts.length - 1]; if (l && l[1] === d) l[0]++; else stts.push([1, d]); }
+  const dataLen = sizes.reduce((a, x) => a + x, 0);
+  const build = mdatAt => box('moov',
+    full('mvhd', 0, 0, be(0), be(0), be(scale), be(total), be(0x00010000), [1, 0, 0, 0], new Array(8).fill(0), matrix, new Array(24).fill(0), be(2)),
+    box('trak',
+      full('tkhd', 0, 3, be(0), be(0), be(1), be(0), be(total), new Array(8).fill(0), [0, 0, 0, 0, 1, 0, 0, 0], matrix, be(0), be(0)),
+      box('mdia',
+        full('mdhd', 0, 0, be(0), be(0), be(scale), be(total), [lang >> 8, lang & 255, 0, 0]),
+        buf.subarray(hdlr.p, hdlr.e),
+        box('minf',
+          ...mi.filter(x => x.t === 'smhd' || x.t === 'dinf').map(x => buf.subarray(x.p, x.e)),
+          ...(find(mi, 'dinf') ? [] : [box('dinf', full('dref', 0, 0, be(1), full('url ', 0, 1)))]),
+          box('stbl',
+            buf.subarray(stsd.p, stsd.e),
+            full('stts', 0, 0, be(stts.length), stts.flatMap(([c, d]) => [...be(c), ...be(d)])),
+            full('stsc', 0, 0, be(1), be(1), be(offs.length), be(1)),
+            full('stsz', 0, 0, be(0), be(sizes.length), sizes.flatMap(be)),
+            full('stco', 0, 0, be(1), be(mdatAt)))))));
+  const ftyp = box('ftyp', [...'M4A '].map(c => c.charCodeAt(0)), be(0), [...'M4A mp42isom'].map(c => c.charCodeAt(0)));
+  const moovLen = build(0).length;
+  const mdatAt = ftyp.length + moovLen + 8;
+  const data = new Uint8Array(dataLen); let p = 0;
+  for (let i = 0; i < offs.length; i++) { data.set(buf.subarray(offs[i], offs[i] + sizes[i]), p); p += sizes[i]; }
+  return { blob: new Blob([ftyp, build(mdatAt), new Uint8Array([...be(dataLen + 8), 0x6d, 0x64, 0x61, 0x74]), data], { type: 'audio/mp4' }), dur: total / scale };
 }

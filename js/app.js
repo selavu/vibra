@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.6.1';
+const VERSION = '1.7.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -60,6 +60,8 @@ function coverUrl(t) {
   return url;
 }
 function gradFor(id) { const h = hashHue(id || 'x'); return `linear-gradient(135deg,hsl(${h} 70% 48%),hsl(${(h + 55) % 360} 75% 34%))`; }
+// swap a button's icon without removing the rest of it (the haptic switch inside stays)
+function setIcon(btn, name) { const sv = btn.querySelector(':scope > svg'); if (sv) sv.outerHTML = icon(name); else btn.insertAdjacentHTML('afterbegin', icon(name)); }
 function coverHTML(t, cls = '') {
   const u = coverUrl(t);
   if (u) return `<div class="cov ${cls}" style="background:${gradFor(t?.id)}">${icon('music')}<img src="${u}" alt="" decoding="async" onerror="this.remove()"></div>`;
@@ -316,7 +318,7 @@ function refreshRowsLight() {
     const wasCur = r.classList.contains('on');
     r.classList.toggle('on', cur);
     r.classList.toggle('paused', cur && !P.state.playing);
-    const pl = r.querySelector('.plays'); if (pl) pl.innerHTML = `${icon('play', 'fill')}${t.playCount || 0}`;
+    const pl = r.querySelector('.plays'); if (pl && pl._n !== (t.playCount || 0)) { pl._n = t.playCount || 0; pl.innerHTML = `${icon('play', 'fill')}${pl._n}`; }
     if (cur !== wasCur) {
       const ts = r.querySelector('.tinfo .ts');
       const anim = ts.querySelector('.eqanim');
@@ -717,7 +719,7 @@ async function importLink(raw) {
   try {
     let item;
     if (I.isTikTok(url)) item = await I.fetchTikTok(url, onStatus);
-    else if (I.isYouTube(url)) item = await I.fetchYouTube(url, onStatus);
+    else if (I.isYouTube(url)) item = I.markSource(await I.fetchYouTube(url, onStatus), 'YT');
     else if (I.isInstagram(url)) item = await I.fetchViaCobalt(url, onStatus);
     else { try { item = await I.fetchUrl(url); } catch { item = await I.fetchViaCobalt(url, onStatus); } }
     await addItems([item]);
@@ -824,7 +826,14 @@ function renderMini() {
   const t = tr(P.state.current);
   const m = $('#mini');
   if (S.sel) { renderSelBar(); return; }
-  if (!t) { m.innerHTML = ''; return; }
+  if (!t) { m.innerHTML = ''; m._id = null; return; }
+  // same song: only the play/pause icon changes (no rebuild, the tap is answered at once)
+  const tg = m.querySelector('[data-a=toggle]');
+  if (tg && m._id === t.id && m._cov === t.cover && m._tt === t.title + '\n' + artistOf(t)) {
+    if (m._pl !== P.state.playing) { m._pl = P.state.playing; setIcon(tg, P.state.playing ? 'pause' : 'play'); }
+    return;
+  }
+  Object.assign(m, { _id: t.id, _cov: t.cover, _tt: t.title + '\n' + artistOf(t), _pl: P.state.playing });
   m.innerHTML = `<div class="mini" data-a="openFull">${coverHTML(t)}
     <div class="tinfo"><div class="tt">${esc(t.title)}</div><div class="ts">${esc(artistOf(t))}</div></div>
     <button class="ibtn plain" data-a="toggle">${icon(P.state.playing ? 'pause' : 'play')}</button>
@@ -1334,11 +1343,11 @@ const A = {
   tab: d => { tap(); S.tab = d.tab; S.stack = []; S.sel = null; render(); $('#view').scrollTop = 0; },
   back: () => { tap(); S.stack.pop(); S.sel = null; render(); },
   open: d => { tap(); S.stack.push({ type: d.type, id: d.id }); render(); },
-  toggle: () => { tap(); P.toggle(); },
-  next: () => { tap(); P.next(); },
-  skipB: () => { tap(); P.skip(-1); },
-  skipF: () => { tap(); P.skip(1); },
-  prev: () => { tap(); P.prev(); },
+  toggle: () => { P.toggle(); tap(); },
+  next: () => { P.next(); tap(); },
+  skipB: () => { P.skip(-1); tap(); },
+  skipF: () => { P.skip(1); tap(); },
+  prev: () => { P.prev(); tap(); },
   shuffle: () => { tap(); P.toggleShuffle(); S.set.shuffle = P.state.shuffle; saveSet(); },
   repeat: () => { tap(); P.cycleRepeat(); S.set.repeat = P.state.repeat; saveSet(); toast(T('rp_' + P.state.repeat), { ms: 1200 }); },
   openFull: () => { tap(); openFull(); },
@@ -1553,7 +1562,7 @@ P.subscribe(kind => {
     const f = $('.full');
     if (f) {
       f.classList.toggle('paused', !P.state.playing);
-      const b = $('.bigplay'); if (b) b.innerHTML = icon(P.state.playing ? 'pause' : 'play');
+      const b = $('.bigplay'); if (b) setIcon(b, P.state.playing ? 'pause' : 'play');
       $('[data-a=shuffle]', f)?.classList.toggle('on', P.state.shuffle);
       const r = $('[data-a=repeat]', f); if (r) { r.classList.toggle('on', P.state.repeat !== 'off'); r.innerHTML = icon('repeat') + (P.state.repeat === 'one' ? '<span class="badge1">1</span>' : ''); }
     }

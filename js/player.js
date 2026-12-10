@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { mp3Fix, mp4Dur } from './meta.js';
+import { mp3Fix, mp4Dur, mp4Flat } from './meta.js';
 
 export const BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const PRESETS = {
@@ -26,8 +26,15 @@ export function setRecording(on) {
 }
 
 // Two <audio> elements: the next track starts on the other one while the current fades out (crossfade).
-const mk = () => { const a = new Audio(); a.preload = 'auto'; a.setAttribute('playsinline', ''); a.crossOrigin = 'anonymous'; return a; };
-const els = [mk(), mk()];
+// Listeners are kept in a list so fresh elements (made when the EQ is switched off, or the output changes)
+// get them too; each acts only for the element that is playing now.
+const handlers = [];
+const mk = () => {
+  const a = new Audio(); a.preload = 'auto'; a.setAttribute('playsinline', ''); a.crossOrigin = 'anonymous';
+  handlers.forEach(([ev, f]) => a.addEventListener(ev, x => { if (a === audio) f(x); }));
+  return a;
+};
+let els = [mk(), mk()];
 let audio = els[0];
 export let el = audio;
 const setActive = a => { audio = a; el = a; };
@@ -54,14 +61,26 @@ export const state = {
 const objUrls = new Map();
 let listened = 0, lastT = 0;
 
-function emit(kind = 'state') { subs.forEach(f => f(kind)); }
+// The sound is changed first, the screen right after: emits are gathered and sent in the next frame, so a
+// tap never waits for the redraw (and several changes in a row redraw once).
+let pend = null;
+function emit(kind = 'state') {
+  if (pend) { if (kind === 'state') pend = 'state'; return; }
+  pend = kind;
+  const go = () => { if (!pend) return; const k = pend; pend = null; subs.forEach(f => f(k)); };
+  requestAnimationFrame(go); setTimeout(go, 60); // rAF stops in the background: the timer still delivers
+}
 export function subscribe(f) { subs.add(f); return () => subs.delete(f); }
 export function init(opts) {
   getTrack = opts.getTrack; onPlayed = opts.onPlayed; coverUrl = opts.coverUrl; onMeta = opts.onMeta || onMeta;
   Object.assign(cfg, opts.config || {});
   state.shuffle = !!opts.shuffle; state.repeat = opts.repeat || 'off';
 }
-export function configure(c) { Object.assign(cfg, c); applyEq(); if (state.playing) ensureGraph(); }
+export function configure(c) {
+  Object.assign(cfg, c); applyEq();
+  if (ctx && !wantGraph()) freshEls(false);           // EQ off: back to the direct, instant path at once
+  else if (!ctx && wantGraph() && state.current) freshEls(true);
+}
 
 // The Web Audio graph is only built for the EQ: on iPhone it delays pause, play and seeking (the sound
 // goes through an extra buffer), so without the EQ the <audio> element plays directly and reacts at once.
@@ -69,7 +88,7 @@ const wantGraph = () => cfg.eqOn;
 // crossfades need volume control: the graph, or a browser whose <audio>.volume works (not iOS)
 const canFade = () => cfg.fadeIn && (!!ctx || !isIOS);
 function ensureGraph() {
-  if (ctx || !wantGraph()) return;
+  if (ctx || !wantGraph() || graphFailed) return;
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return;
   try {
@@ -91,8 +110,29 @@ function ensureGraph() {
     }
     applyEq();
     // iOS may suspend/interrupt the context (calls, other apps): resume when we should be playing
-    ctx.onstatechange = () => { if (ctx.state !== 'running' && state.playing) ctx.resume().catch(() => {}); };
-  } catch (e) { console.warn('audio graph failed', e); ctx = null; }
+    ctx.onstatechange = () => { if (ctx && ctx.state !== 'running' && state.playing) ctx.resume().catch(() => {}); };
+  } catch (e) { console.warn('audio graph failed', e); ctx = null; graphFailed = true; }
+}
+let graphFailed = false;
+// An element once wired into Web Audio can't leave it: to drop (or rebuild) the graph, the song moves
+// to fresh <audio> elements at the same spot. Used when the EQ is switched off and when the sound output
+// changes (Bluetooth on/off), where iOS can leave an old graph silent.
+function freshEls(graph) {
+  const cur = audio, t = position(), was = state.playing;
+  const url = objUrls.get(cur);
+  els.forEach(e => { e.pause(); clearInterval(e._ft); const u = objUrls.get(e); if (u && u !== url) URL.revokeObjectURL(u); objUrls.delete(e); });
+  if (ctx) { try { ctx.close(); } catch {} }
+  ctx = null; filters = []; gainNode = null; gains.clear();
+  els = [mk(), mk()];
+  setActive(els[0]);
+  if (graph) ensureGraph();
+  if (!url) return;
+  objUrls.set(audio, url);
+  audio.src = url;
+  pausedAt = t;
+  const a = audio, at = () => { if (a === audio && Math.abs(a.currentTime - t) > 0.3) try { a.currentTime = t; } catch {} };
+  a.addEventListener('loadedmetadata', at, { once: true });
+  if (was) play(); // still inside the tap that changed the setting: iOS allows the new element to play
 }
 export function applyEq() {
   if (!filters.length) return;
@@ -148,16 +188,21 @@ export const duration = trueDur;
 
 async function fixMp3(id, blob) {
   const t = getTrack(id);
-  if (!t || t.mp3chk >= 2) return blob;
+  if (!t || t.mp3chk >= 3) return blob;
   const ty = blob.type || t.type || '';
   if (/mp4|m4a|aac|quicktime/.test(ty)) {
-    try { const d = await mp4Dur(blob); t.mp3chk = 2; if (d > 1) { t.realDur = d; t.duration = Math.round(d); } onMeta(t); } catch {}
+    try {
+      const f = await mp4Flat(blob); // YouTube's fragmented audio → plain MP4: iPhone seeks it at once
+      if (f) { blob = f.blob; t.realDur = f.dur; t.duration = Math.round(f.dur); t.size = blob.size; db.put('audio', { id, blob }).catch(() => {}); }
+      else { const d = await mp4Dur(blob); if (d > 1) { t.realDur = d; t.duration = Math.round(d); } }
+      t.mp3chk = 3; onMeta(t);
+    } catch (e) { console.warn('mp4 fix', e); }
     return blob;
   }
   if (!/mpeg|mp3/.test(ty)) return blob;
   try {
     const f = await mp3Fix(blob);
-    t.mp3chk = 2;
+    t.mp3chk = 3;
     if (f) {
       t.realDur = f.dur; t.duration = Math.round(f.dur);
       if (f.blob) { blob = f.blob; db.put('audio', { id, blob }).catch(() => {}); }
@@ -171,7 +216,7 @@ let loadTok = 0;
 // xf: crossfade seconds (0 = plain switch)
 async function load(i, autoplay = true, xf = 0) {
   const tok = ++loadTok;
-  endFading = false; pausedAt = null;
+  endFading = false; pausedAt = null; seekTo = null;
   commitListen();
   const wasPlaying = state.playing && !audio.paused;
   state.index = i;
@@ -192,7 +237,7 @@ async function load(i, autoplay = true, xf = 0) {
   const prevUrl = objUrls.get(nx);
   const url = URL.createObjectURL(blob);
   objUrls.set(nx, url);
-  nx.src = url;
+  nx.src = url; srcAt = performance.now();
   if (prevUrl) URL.revokeObjectURL(prevUrl);
   setActive(nx);
   lastT = 0;
@@ -210,9 +255,15 @@ async function load(i, autoplay = true, xf = 0) {
 }
 
 // fades: resume/start fade in, pause fades out, songs crossfade into each other
-let fadeToken = 0, endFading = false, pre = null, pausedAt = null;
+let fadeToken = 0, endFading = false, pre = null, pausedAt = null, seekTo = null, srcAt = 0;
+function setTime(t) {
+  seekTo = t; lastT = t;
+  try { audio.currentTime = t; } catch {}
+  if (!audio.seeking) seekTo = null;
+}
 // where the song is: while paused it is exactly where pause was pressed (the fade-out doesn't move it)
-export const position = () => pausedAt ?? audio.currentTime;
+// while a seek is still running the element reports the old spot: use where it is going
+export const position = () => pausedAt ?? seekTo ?? audio.currentTime;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const nextIndex = () => state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
@@ -228,18 +279,18 @@ export async function play(fade = true) {
   ensureGraph();
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   const token = ++fadeToken;
-  els.forEach(e => { if (e !== audio) { e.pause(); fadeTo(0, 0, e); } });
-  fadeTo(1, 0);
+  const a = audio;
   // resume exactly where pause was pressed (iOS may move or reset the position of a paused element)
   const want = pausedAt;
-  if (want != null && Math.abs(audio.currentTime - want) > 0.05) { try { audio.currentTime = want; } catch {} }
+  if (want != null && Math.abs(a.currentTime - want) > 0.05) setTime(want);
+  fadeTo(1, 0);
+  const p = a.play(); // the sound starts first, the screen follows
   state.playing = true; emit();
-  try { await audio.play(); } catch (e) { console.warn(e); state.playing = false; emit(); return; }
-  if (want != null && Math.abs(audio.currentTime - want) > 0.5) { try { audio.currentTime = want; } catch {} }
-  if (token !== fadeToken) return;
+  els.forEach(e => { if (e !== a) { if (!e.paused) e.pause(); fadeTo(0, 0, e); } });
+  try { await p; } catch (e) { console.warn(e); if (token === fadeToken) { state.playing = false; emit(); } return; }
+  if (token !== fadeToken || a !== audio) return;
+  if (want != null && Math.abs(a.currentTime - want) > 0.5) setTime(want);
   pausedAt = null;
-  // resume after a pause: the full fade; a new track: a short one
-
 }
 function fadeTo(v, sec, a = audio) {
   const gn = gains.get(a);
@@ -262,22 +313,22 @@ function fadeTo(v, sec, a = audio) {
     }, 30);
   }
 }
-export async function pause() {
-  const token = ++fadeToken;
-  const wasPlaying = !audio.paused;
-  if (pausedAt == null) pausedAt = audio.currentTime;
-  // pause is instant: the sound stops on the tap
-  els.forEach(e => e.pause());
+export function pause() {
+  ++fadeToken;
+  audio.pause(); // the sound stops on the tap
+  if (pausedAt == null) pausedAt = seekTo ?? audio.currentTime;
+  els.forEach(e => { if (!e.paused) e.pause(); });
   state.playing = false; emit();
-  void token; void wasPlaying;
 }
 export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
 export function stop() { ++fadeToken; els.forEach(e => e.pause()); state.playing = false; emit(); }
 export function seek(t) {
+  if (!state.current || !isFinite(t)) return;
   if (endFading && state.playing) fadeTo(1, 0);
   endFading = false;
+  t = Math.max(0, t);
   if (!state.playing) pausedAt = t;
-  audio.currentTime = t; lastT = t;
+  setTime(t);
   emit('time');
 }
 
@@ -301,18 +352,18 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
 }
 export function next(auto = false, xf) {
   if (!state.queue.length) return;
-  if (auto && state.repeat === 'one') { endFading = false; audio.currentTime = 0; return play(false); }
+  if (auto && state.repeat === 'one') { endFading = false; pausedAt = null; setTime(0); return play(false); }
   if (xf === undefined) xf = canFade() && state.playing ? 0.45 : 0;
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;
-    else { commitListen(); stop(); audio.currentTime = 0; return; }
+    else { commitListen(); stop(); pausedAt = 0; setTime(0); return; }
   }
   return load(i, true, xf);
 }
 const quickX = () => (canFade() && state.playing ? 0.45 : 0);
 export function prev() {
-  if (audio.currentTime > 3 || state.index <= 0) { seek(0); if (!state.playing) play(false); return; }
+  if (position() > 3 || state.index <= 0) { seek(0); if (!state.playing) play(false); return; }
   return load(state.index - 1, true, quickX());
 }
 export function jump(i) { return load(i, true, quickX()); }
@@ -393,13 +444,17 @@ if ('mediaSession' in navigator) {
   h('nexttrack', () => next());
   h('previoustrack', () => prev());
   h('seekto', e => seek(e.seekTime));
-  h('seekbackward', () => skip(-1));
-  h('seekforward', () => skip(1));
+  // no seekbackward/seekforward: with them iOS shows ±skip instead of next/previous on the lock screen,
+  // and headphone / car buttons stop switching songs
+  h('seekbackward', null);
+  h('seekforward', null);
 }
 
 // listeners on both elements, acting only for the current one
-const on = (ev, f) => els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); }));
+const on = (ev, f) => { handlers.push([ev, f]); els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); })); };
+on('seeked', () => { seekTo = null; });
 on('timeupdate', () => {
+  if (audio.seeking) return;
   const t = audio.currentTime, d = t - lastT;
   if (d > 0 && d < 2.5 && !audio.paused) listened += d;
   lastT = t;
@@ -420,7 +475,8 @@ on('timeupdate', () => {
   }
 });
 on('ended', () => { if (state.current) next(true, 0); });
-on('pause', () => { if (state.current && state.playing && !audio.ended && !endFading) { state.playing = false; emit(); } });
+// paused by iOS itself (headphones taken off, Bluetooth gone, a call): keep the spot for resume
+on('pause', () => { if (state.current && state.playing && !audio.ended && !endFading && performance.now() - srcAt > 800) { if (pausedAt == null) pausedAt = audio.currentTime; state.playing = false; emit(); } });
 on('play', () => { if (state.current && !state.playing) { state.playing = true; emit(); } });
 on('error', () => { console.warn('audio error', audio.error); });
 window.addEventListener('pagehide', commitListen);
