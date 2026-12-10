@@ -86,7 +86,9 @@ export function configure(c) {
 // The Web Audio graph is only built for the EQ: on iPhone it delays pause, play and seeking (the sound
 // goes through an extra buffer), so without the EQ the <audio> element plays directly and reacts at once.
 // iPhone ignores <audio>.volume: rises and song blends need the graph there too.
-const wantGraph = () => cfg.eqOn || (isIOS && (cfg.rise || +cfg.xfade > 0));
+// On iPhone the graph makes every button lag (and can break Bluetooth / background play), so there it is
+// built only for the EQ. Rise and song blends need volume control: elsewhere the element's own volume.
+const wantGraph = () => cfg.eqOn;
 // crossfades need volume control: the graph, or a browser whose <audio>.volume works (not iOS)
 const canFade = () => +cfg.xfade > 0 && (!!ctx || !isIOS);
 const canRise = () => cfg.rise && (!!ctx || !isIOS);
@@ -264,8 +266,7 @@ function setTime(t) {
   seekTo = seekWant = t; lastT = t;
   // with the graph, mute until the new spot plays (no bit of the old spot after the tap)
   if (ctx && state.playing) fadeTo(0, 0);
-  // iPhone: fastSeek jumps without decoding up to the exact sample; corrected on 'seeked' if it landed off
-  try { if (isIOS && audio.fastSeek) audio.fastSeek(t); else audio.currentTime = t; } catch {}
+  try { audio.currentTime = t; } catch {}
   if (!audio.seeking) { seekTo = null; if (ctx && state.playing) fadeTo(1, 0.05); }
 }
 // where the song is: while paused it is exactly where pause was pressed (the fade-out doesn't move it)
@@ -286,9 +287,10 @@ export async function play(fade = true) {
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
   const token = ++fadeToken;
   const a = audio;
-  // resume exactly where pause was pressed (iOS may move or reset the position of a paused element)
+  // iOS sometimes resets a paused element to the start: only then put it back. Small differences are
+  // left alone — re-seeking on every play made fast pause/play jump back and forth.
   const want = pausedAt;
-  if (want != null && Math.abs(a.currentTime - want) > 0.05) setTime(want);
+  if (want != null && Math.abs(a.currentTime - want) > 1) setTime(want);
   const rise = fade && canRise();
   fadeTo(rise ? 0 : 1, 0);
   const p = a.play(); // the sound starts first, the screen follows
@@ -297,7 +299,7 @@ export async function play(fade = true) {
   try { await p; } catch (e) { console.warn(e); if (token === fadeToken) { state.playing = false; emit(); } return; }
   if (token !== fadeToken || a !== audio) return;
   if (rise) fadeTo(1, Math.max(0.1, +cfg.riseSec || 0.6)); // smooth rise after pause
-  if (want != null && Math.abs(a.currentTime - want) > 0.5) setTime(want);
+  if (want != null && Math.abs(a.currentTime - want) > 1.5) setTime(want);
   pausedAt = null;
 }
 function fadeTo(v, sec, a = audio) {
@@ -321,8 +323,9 @@ function fadeTo(v, sec, a = audio) {
     }, 30);
   }
 }
+let pausedTap = 0;
 export function pause() {
-  ++fadeToken;
+  ++fadeToken; pausedTap = performance.now();
   if (ctx) fadeTo(0, 0); // silence at once even if iOS still has sound buffered in the graph
   audio.pause(); // the sound stops on the tap
   if (pausedAt == null) pausedAt = seekTo ?? audio.currentTime;
@@ -462,7 +465,6 @@ if ('mediaSession' in navigator) {
 // listeners on both elements, acting only for the current one
 const on = (ev, f) => { handlers.push([ev, f]); els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); })); };
 on('seeked', () => {
-  if (seekWant != null && Math.abs(audio.currentTime - seekWant) > 0.4) { const w = seekWant; seekWant = null; try { audio.currentTime = w; } catch {} return; }
   seekTo = seekWant = null;
   if (ctx && state.playing && !endFading) fadeTo(1, 0.05);
 });
@@ -489,8 +491,9 @@ on('timeupdate', () => {
 });
 on('ended', () => { if (state.current) next(true, 0); });
 // paused by iOS itself (headphones taken off, Bluetooth gone, a call): keep the spot for resume
-on('pause', () => { if (state.current && state.playing && !audio.ended && !endFading && performance.now() - srcAt > 800) { if (pausedAt == null) pausedAt = audio.currentTime; state.playing = false; emit(); } });
-on('play', () => { if (state.current && !state.playing) { state.playing = true; emit(); } });
+// events arrive late: when pause/play is tapped quickly, an old one must not flip the state back
+on('pause', () => { if (audio.paused && state.current && state.playing && !audio.ended && !endFading && performance.now() - srcAt > 800) { if (pausedAt == null) pausedAt = audio.currentTime; state.playing = false; emit(); } });
+on('play', () => { if (!audio.paused && state.current && !state.playing && performance.now() - pausedTap > 500) { state.playing = true; emit(); } });
 on('error', () => { console.warn('audio error', audio.error); });
 window.addEventListener('pagehide', commitListen);
 export const level = () => (gains.get(audio) ? gains.get(audio).gain.value : audio.volume);

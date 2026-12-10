@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.7.1';
+const VERSION = '1.7.2';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -795,6 +795,7 @@ function settingsView() {
     ${sw('rise', T('rise'), 'wave', T('riseSub'))}
     ${st.rise ? slider('riseSec', T('riseSec'), 0.2, 3, 0.1, st.riseSec) : ''}
     ${slider('xfade', T('xfade'), 0, 12, 0.5, st.xfade, T('xfadeSub'))}
+    ${IOS && !st.eqOn && (st.rise || st.xfade > 0) ? `<div class="muted" style="font-size:12.5px;padding:6px 2px">${T('iosFadeNote')}</div>` : ''}
   </div>
   <div class="sec">${T('screenSec')}</div>
   <div class="group">
@@ -1542,6 +1543,7 @@ document.addEventListener('change', e => {
   setSetting(k, v);
 });
 
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const secLabel = (k, v) => k === 'xfade' && !v ? T('off') : v.toFixed(1) + ' ' + T('sec');
 function slider(k, label, min, max, step, v, sub) {
   return `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${label}</span><span class="val" id="val_${k}">${secLabel(k, v)}</span></div><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-set="${k}" style="--p:${(v - min) / (max - min) * 100}%">${sub ? `<div class="muted" style="font-size:12.5px;margin-top:2px">${sub}</div>` : ''}</div>`;
