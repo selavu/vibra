@@ -7,16 +7,24 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 
 // ---------------- state ----------------
 const DEFAULTS = {
   lang: (navigator.language || 'ru').startsWith('ru') || (navigator.language || '').startsWith('uk') ? 'ru' : 'en',
-  theme: 'dark', haptics: true, fadeIn: true, fadeSec: 1.5, skipSec: 15, audioFx: false, resume: true, bottomAdj: 0, v: 3,
+  theme: 'dark', haptics: true, rise: true, riseSec: 0.6, xfade: 3, skipSec: 15, audioFx: false, resume: true, bottomAdj: 0, v: 3,
   eqOn: false, eq: P.PRESETS.flat.slice(), eqPreset: 'flat',
   autoLyrics: true, whisper: 'Xenova/whisper-base', aiLang: 'auto',
   sortKey: 'addedAt', sortDir: 'desc', shuffle: false, repeat: 'all',
 };
+{ // v1.7.1: "smoothness" split into the rise after pause and the song-to-song blend
+  const o = JSON.parse(localStorage.getItem('vibra.settings') || 'null');
+  if (o && o.xfade === undefined && 'fadeIn' in o) {
+    o.xfade = o.fadeIn ? Math.min(12, Math.max(1, Math.round((o.fadeSec || 1.5) * 2 * 2) / 2)) : 0;
+    o.rise = true; o.riseSec = 0.6; delete o.fadeIn; delete o.fadeSec;
+    localStorage.setItem('vibra.settings', JSON.stringify(o));
+  }
+}
 const S = {
   tracks: new Map(),
   playlists: [],
@@ -784,8 +792,9 @@ function settingsView() {
   <div class="sec">${T('soundSec')}</div>
   <div class="group">
     <button class="cell" data-a="eq"><span class="ico">${icon('eq')}</span><span class="lbl">${T('eq')}</span><span class="val">${st.eqOn ? T('pr_' + st.eqPreset) : T('off')}</span>${icon('right', 'chev')}</button>
-    ${sw('fadeIn', T('fadeIn'), 'wave', T('fadeSub'))}
-    ${st.fadeIn ? `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${T('fadeSec')}</span><span class="val" id="fadeval">${st.fadeSec.toFixed(1)} ${T('sec')}</span></div><input type="range" min="0.3" max="5" step="0.1" value="${st.fadeSec}" data-set="fadeSec" style="--p:${(st.fadeSec - 0.3) / 4.7 * 100}%"></div>` : ''}
+    ${sw('rise', T('rise'), 'wave', T('riseSub'))}
+    ${st.rise ? slider('riseSec', T('riseSec'), 0.2, 3, 0.1, st.riseSec) : ''}
+    ${slider('xfade', T('xfade'), 0, 12, 0.5, st.xfade, T('xfadeSub'))}
   </div>
   <div class="sec">${T('screenSec')}</div>
   <div class="group">
@@ -1521,23 +1530,28 @@ document.addEventListener('input', e => {
     S.set.bottomAdj = +e.target.value; e.target.style.setProperty('--p', (S.set.bottomAdj + 40) / 80 * 100 + '%');
     $('#badjval').textContent = (S.set.bottomAdj > 0 ? '+' : '') + S.set.bottomAdj + ' px'; saveSet(); fitScreen();
   }
-  if (k === 'fadeSec') {
-    S.set.fadeSec = +e.target.value; e.target.style.setProperty('--p', (S.set.fadeSec - 0.3) / 4.7 * 100 + '%');
-    $('#fadeval').textContent = S.set.fadeSec.toFixed(1) + ' s'; saveSet(); P.configure({ fadeSec: S.set.fadeSec });
+  if (k === 'riseSec' || k === 'xfade') {
+    const r = e.target, v = +r.value; S.set[k] = v;
+    r.style.setProperty('--p', (v - r.min) / (r.max - r.min) * 100 + '%');
+    $('#val_' + k).textContent = secLabel(k, v); saveSet(); P.configure({ [k]: v });
   }
 });
 document.addEventListener('change', e => {
-  const k = e.target.dataset?.set; if (!k || k === 'fadeSec' || k === 'bottomAdj') return;
+  const k = e.target.dataset?.set; if (!k || k === 'riseSec' || k === 'xfade' || k === 'bottomAdj') return;
   const v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
   setSetting(k, v);
 });
 
+const secLabel = (k, v) => k === 'xfade' && !v ? T('off') : v.toFixed(1) + ' ' + T('sec');
+function slider(k, label, min, max, step, v, sub) {
+  return `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${label}</span><span class="val" id="val_${k}">${secLabel(k, v)}</span></div><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-set="${k}" style="--p:${(v - min) / (max - min) * 100}%">${sub ? `<div class="muted" style="font-size:12.5px;margin-top:2px">${sub}</div>` : ''}</div>`;
+}
 function setSetting(k, v) {
   S.set[k] = v; saveSet(); tap();
   if (k === 'lang') setLang(v);
   if (k === 'theme') applyTheme();
   if (k === 'haptics') setHaptics(v);
-  if (k === 'fadeIn') P.configure({ fadeIn: v });
+  if (k === 'rise') P.configure({ rise: v });
   if (k === 'skipSec') { S.set.skipSec = Math.max(1, Math.min(600, Math.round(+v) || 15)); saveSet(); P.configure({ skipSec: S.set.skipSec }); render(); }
   if (k === 'repeat') P.setRepeat(v);
   if (k === 'audioFx') {
@@ -1616,7 +1630,7 @@ async function boot() {
   await loadAll();
   P.init({
     getTrack: tr, onPlayed, coverUrl, onMeta: t => saveTrack(t),
-    config: { audioFx: S.set.audioFx, fadeIn: S.set.fadeIn, fadeSec: S.set.fadeSec, skipSec: S.set.skipSec || 15, eqOn: S.set.eqOn, eq: S.set.eq },
+    config: { rise: S.set.rise, riseSec: S.set.riseSec, xfade: S.set.xfade, skipSec: S.set.skipSec || 15, eqOn: S.set.eqOn, eq: S.set.eq },
     shuffle: S.set.shuffle, repeat: S.set.repeat,
   });
   render();

@@ -41,7 +41,8 @@ const setActive = a => { audio = a; el = a; };
 
 let ctx = null, filters = [], gainNode = null;
 const gains = new Map(); // element → its own GainNode (fades), both feed the shared EQ
-let cfg = { audioFx: true, fadeIn: true, fadeSec: 1.5, eqOn: false, eq: PRESETS.flat.slice() };
+// rise: smooth rise of the sound after pause; xfade: seconds songs blend into each other (0 = off)
+let cfg = { rise: true, riseSec: 0.6, xfade: 3, eqOn: false, eq: PRESETS.flat.slice() };
 let getTrack = () => null;
 let onPlayed = () => {};
 let onMeta = () => {};
@@ -84,9 +85,11 @@ export function configure(c) {
 
 // The Web Audio graph is only built for the EQ: on iPhone it delays pause, play and seeking (the sound
 // goes through an extra buffer), so without the EQ the <audio> element plays directly and reacts at once.
-const wantGraph = () => cfg.eqOn;
+// iPhone ignores <audio>.volume: rises and song blends need the graph there too.
+const wantGraph = () => cfg.eqOn || (isIOS && (cfg.rise || +cfg.xfade > 0));
 // crossfades need volume control: the graph, or a browser whose <audio>.volume works (not iOS)
-const canFade = () => cfg.fadeIn && (!!ctx || !isIOS);
+const canFade = () => +cfg.xfade > 0 && (!!ctx || !isIOS);
+const canRise = () => cfg.rise && (!!ctx || !isIOS);
 function ensureGraph() {
   if (ctx || !wantGraph() || graphFailed) return;
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -256,10 +259,14 @@ async function load(i, autoplay = true, xf = 0) {
 
 // fades: resume/start fade in, pause fades out, songs crossfade into each other
 let fadeToken = 0, endFading = false, pre = null, pausedAt = null, seekTo = null, srcAt = 0;
+let seekWant = null;
 function setTime(t) {
-  seekTo = t; lastT = t;
-  try { audio.currentTime = t; } catch {}
-  if (!audio.seeking) seekTo = null;
+  seekTo = seekWant = t; lastT = t;
+  // with the graph, mute until the new spot plays (no bit of the old spot after the tap)
+  if (ctx && state.playing) fadeTo(0, 0);
+  // iPhone: fastSeek jumps without decoding up to the exact sample; corrected on 'seeked' if it landed off
+  try { if (isIOS && audio.fastSeek) audio.fastSeek(t); else audio.currentTime = t; } catch {}
+  if (!audio.seeking) { seekTo = null; if (ctx && state.playing) fadeTo(1, 0.05); }
 }
 // where the song is: while paused it is exactly where pause was pressed (the fade-out doesn't move it)
 // while a seek is still running the element reports the old spot: use where it is going
@@ -272,8 +279,7 @@ function prefetchNext() {
   const id = state.queue[nextIndex()];
   if (id && id !== state.current && (!pre || pre.id !== id)) pre = { id, p: db.blob(id) };
 }
-const fadeSec = () => Math.max(0.2, +cfg.fadeSec || 1.5);
-const xfadeSec = () => Math.min(8, Math.max(1.5, fadeSec() * 2));
+const xfadeSec = () => Math.min(12, Math.max(0.5, +cfg.xfade || 0));
 export async function play(fade = true) {
   if (!state.current) return;
   ensureGraph();
@@ -283,12 +289,14 @@ export async function play(fade = true) {
   // resume exactly where pause was pressed (iOS may move or reset the position of a paused element)
   const want = pausedAt;
   if (want != null && Math.abs(a.currentTime - want) > 0.05) setTime(want);
-  fadeTo(1, 0);
+  const rise = fade && canRise();
+  fadeTo(rise ? 0 : 1, 0);
   const p = a.play(); // the sound starts first, the screen follows
   state.playing = true; emit();
   els.forEach(e => { if (e !== a) { if (!e.paused) e.pause(); fadeTo(0, 0, e); } });
   try { await p; } catch (e) { console.warn(e); if (token === fadeToken) { state.playing = false; emit(); } return; }
   if (token !== fadeToken || a !== audio) return;
+  if (rise) fadeTo(1, Math.max(0.1, +cfg.riseSec || 0.6)); // smooth rise after pause
   if (want != null && Math.abs(a.currentTime - want) > 0.5) setTime(want);
   pausedAt = null;
 }
@@ -315,6 +323,7 @@ function fadeTo(v, sec, a = audio) {
 }
 export function pause() {
   ++fadeToken;
+  if (ctx) fadeTo(0, 0); // silence at once even if iOS still has sound buffered in the graph
   audio.pause(); // the sound stops on the tap
   if (pausedAt == null) pausedAt = seekTo ?? audio.currentTime;
   els.forEach(e => { if (!e.paused) e.pause(); });
@@ -353,7 +362,7 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
 export function next(auto = false, xf) {
   if (!state.queue.length) return;
   if (auto && state.repeat === 'one') { endFading = false; pausedAt = null; setTime(0); return play(false); }
-  if (xf === undefined) xf = canFade() && state.playing ? 0.45 : 0;
+  if (xf === undefined) xf = 0; // a tap switches at once; the blend is for songs ending on their own
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;
@@ -361,7 +370,7 @@ export function next(auto = false, xf) {
   }
   return load(i, true, xf);
 }
-const quickX = () => (canFade() && state.playing ? 0.45 : 0);
+const quickX = () => 0;
 export function prev() {
   if (position() > 3 || state.index <= 0) { seek(0); if (!state.playing) play(false); return; }
   return load(state.index - 1, true, quickX());
@@ -452,7 +461,11 @@ if ('mediaSession' in navigator) {
 
 // listeners on both elements, acting only for the current one
 const on = (ev, f) => { handlers.push([ev, f]); els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); })); };
-on('seeked', () => { seekTo = null; });
+on('seeked', () => {
+  if (seekWant != null && Math.abs(audio.currentTime - seekWant) > 0.4) { const w = seekWant; seekWant = null; try { audio.currentTime = w; } catch {} return; }
+  seekTo = seekWant = null;
+  if (ctx && state.playing && !endFading) fadeTo(1, 0.05);
+});
 on('timeupdate', () => {
   if (audio.seeking) return;
   const t = audio.currentTime, d = t - lastT;
@@ -466,7 +479,7 @@ on('timeupdate', () => {
   const ni = nextIndex();
   if (canFade() && !endFading && left > 0) {
     if (ni >= 0 && state.repeat !== 'one' && left <= xfadeSec()) { endFading = true; next(true, Math.max(0.6, left)); return; }
-    if (left <= Math.min(fadeSec(), 3)) { endFading = true; fadeTo(0, left); }
+    if (left <= Math.min(xfadeSec(), 3)) { endFading = true; fadeTo(0, left); }
   }
   // the browser thinks the file is longer than the sound in it: end on time
   if (left <= 0.05 && audio.duration > dur * 1.04) { endFading = false; next(true); }
