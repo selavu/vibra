@@ -291,8 +291,10 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px;
 #full:empty { display: none; }
 .full {
   position: fixed; inset: 0; z-index: 50; background: var(--bg); display: flex; flex-direction: column;
-  padding: calc(var(--safe-t) + 6px) 24px calc(var(--pad-b) + 16px); animation: up .3s cubic-bezier(.2,.9,.3,1); overflow: hidden;
+  padding: calc(var(--safe-t) + 6px) 24px calc(var(--pad-b) + 16px); overflow: hidden;
 }
+/* slides up only when it is opened, never on a redraw (track change, like, lyrics) */
+.full.opening { animation: up .3s cubic-bezier(.2,.9,.3,1); }
 .full .bgblur { position: absolute; inset: -40px; background-size: cover; background-position: center; filter: blur(60px) saturate(1.4) brightness(.55); opacity: .9; z-index: -1; transform: scale(1.2); }
 [data-theme="light"] .full .bgblur { filter: blur(60px) saturate(1.3) brightness(1.15); opacity: .55; }
 [data-theme="mono"] .full .bgblur { display: none; }
@@ -372,10 +374,6 @@ html, button, a, input, label { touch-action: manipulation; }
 .cov { position: relative; }
 .cov > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 /* track change in the full player: the cover and title slide in, the player itself stays */
-.full.swap { animation: none; }
-.full.swap .bigcov, .full.swap .tinfo, .full.swap .bgblur { animation: swapN .45s cubic-bezier(.2,.9,.3,1); }
-.full.swap.prev .bigcov, .full.swap.prev .tinfo { animation-name: swapP; }
-.full.swap .bgblur { animation-name: fadeIn; animation-duration: .6s; }
 @keyframes swapN { from { opacity: 0; transform: translateX(28%) scale(.9); } to { opacity: 1; transform: none; } }
 @keyframes swapP { from { opacity: 0; transform: translateX(-28%) scale(.9); } to { opacity: 1; transform: none; } }
 @keyframes fadeIn { from { opacity: 0; } }

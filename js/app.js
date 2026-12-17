@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -930,7 +930,7 @@ function renderFull(swap) {
   full.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0 - 14; if (dy > 0) { full.style.animation = 'none'; full.style.transition = 'none'; full.style.transform = `translateY(${dy}px)`; } }, { passive: true });
   full.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 144) closeFull(); else { full.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1)'; full.style.transform = ''; } });
   updateTime();
-  if (swap) setTimeout(() => $('.full')?.classList.remove('swap', 'next', 'prev'), 600);
+  if (swap) setTimeout(() => $('.full')?.classList.remove('swap', 'next', 'prev'), 500);
 }
 function lyricsHTML(t) {
   lyr = parseLRC(t.lyrics);
@@ -965,7 +965,7 @@ function updateTime() {
     }
   }
 }
-function openFull() { S.full = true; renderFull(); }
+function openFull() { S.full = true; renderFull(); const f = $('.full'); if (f) { f.classList.add('opening'); setTimeout(() => f.classList.remove('opening'), 350); } }
 function closeFull() { S.full = false; $('#full').innerHTML = ''; lyr = null; }
 
 // ---------------- sheets: track menu etc ----------------

@@ -59,7 +59,7 @@ export const state = {
   get current() { return this.queue[this.index] || null; },
 };
 
-let listened = 0, lastT = 0, pausedAt = null, seekTo = null, srcAt = 0, pausedTap = 0, playTok = 0;
+let listened = 0, lastT = 0, pausedAt = null, seekTo = null, srcAt = 0, pausedTap = 0;
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
 // The sound is changed first, the screen right after: emits are gathered and sent in the next frame.
@@ -239,7 +239,7 @@ async function primeAround() {
 let loadTok = 0;
 async function load(i, autoplay = true) {
   const tok = ++loadTok;
-  pausedAt = null; seekTo = null;
+  pausedAt = null; seekTo = null; seekPend = null;
   commitListen();
   state.index = i;
   const id = state.current;
@@ -254,9 +254,9 @@ async function load(i, autoplay = true) {
     e = old;
     setSrc(e, id, blob);
   } else if (e.currentTime > 0.05) { try { e.currentTime = 0; } catch {} }
-  if (e !== old) old.pause();
+  if (e !== old) { old.muted = true; old.pause(); }
   setActive(e);
-  srcAt = performance.now(); lastT = 0;
+  srcAt = performance.now(); lastT = 0; fresh = true;
   updateSession();
   if (autoplay) play(); else { state.playing = false; emit(); }
   emit();
@@ -264,40 +264,61 @@ async function load(i, autoplay = true) {
   fixLater([id]);
 }
 
+// iPhone fades the sound out on pause()/seek by itself, and runs every play/pause/seek one after another, so
+// fast taps used to pile up and play out later. Here: `muted` cuts the sound on the tap (it acts at once),
+// and the element gets only the last wish — taps in a burst are merged, never queued.
+let want = false, lastOp = 0, opT = 0, seekPend = null, fresh = false; // fresh: a new song was put in, start it
+function apply() {
+  clearTimeout(opT);
+  const gap = performance.now() - lastOp;
+  if (gap < 180) { opT = setTimeout(apply, 180 - gap); return; }
+  const a = audio;
+  if (want && (a.paused || fresh)) {
+    lastOp = performance.now(); fresh = false;
+    const w = pausedAt;
+    if (w != null && Math.abs(a.currentTime - w) > 1) doSeek(w); // iOS reset a paused song to the start
+    a.muted = false;
+    a.play().then(() => { if (a === audio && want) pausedAt = null; })
+      .catch(e => { console.warn(e); if (a === audio && want && a.paused) { want = false; state.playing = false; emit(); } });
+  } else if (!want && !a.paused) {
+    lastOp = performance.now();
+    a.pause();
+  }
+}
+function doSeek(t) {
+  if (want) audio.muted = true; // no bit of the old spot (nor iPhone's fade) after the tap
+  try { audio.currentTime = t; } catch {}
+  if (!audio.seeking) { seekTo = null; if (want) audio.muted = false; }
+}
 function setTime(t) {
   seekTo = t; lastT = t;
-  try { audio.currentTime = t; } catch {}
-  if (!audio.seeking) seekTo = null;
+  if (audio.seeking) { seekPend = t; return; } // a seek is running: only the last target is used
+  doSeek(t);
 }
 // while paused it is exactly where pause was pressed; while a seek runs, where it is going
 export const position = () => pausedAt ?? seekTo ?? audio.currentTime;
 
-export async function play() {
+export function play() {
   if (!state.current) return;
   ensureGraph();
   if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-  const tok = ++playTok, a = audio;
-  // iOS sometimes resets a paused element to the start: only then put it back
-  const want = pausedAt;
-  if (want != null && Math.abs(a.currentTime - want) > 1) setTime(want);
+  want = true; state.playing = true;
   mute(false);
-  const p = a.play(); // the sound starts first, the screen follows
-  state.playing = true; emit();
-  els.forEach(e => { if (e !== a && !e.paused) e.pause(); });
-  try { await p; } catch (e) { console.warn(e); if (tok === playTok && a === audio) { state.playing = false; emit(); } return; }
-  if (tok !== playTok || a !== audio) return;
-  pausedAt = null;
+  if (!audio.paused) { audio.muted = false; pausedAt = null; } // still going (muted): sound back at once
+  els.forEach(e => { if (e !== audio && !e.paused) { e.muted = true; e.pause(); } });
+  apply();
+  emit();
 }
 export function pause() {
-  ++playTok; pausedTap = performance.now();
-  mute(true); // with the EQ: silence at once even if iOS still has sound buffered
-  audio.pause();
-  if (pausedAt == null) pausedAt = seekTo ?? audio.currentTime;
-  els.forEach(e => { if (!e.paused) e.pause(); });
-  state.playing = false; emit();
+  pausedTap = performance.now();
+  if (pausedAt == null) pausedAt = position();
+  want = false; state.playing = false;
+  audio.muted = true; mute(true); // silence on the tap
+  apply();
+  emit();
 }
 export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
-export function stop() { ++playTok; els.forEach(e => e.pause()); state.playing = false; emit(); }
+export function stop() { want = false; clearTimeout(opT); els.forEach(e => e.pause()); state.playing = false; emit(); }
 export function seek(t) {
   if (!state.current || !isFinite(t)) return;
   t = Math.max(0, t);
@@ -423,7 +444,11 @@ if ('mediaSession' in navigator) {
 
 // listeners on every element, acting only for the current one
 const on = (ev, f) => { handlers.push([ev, f]); els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); })); };
-on('seeked', () => { seekTo = null; });
+on('seeked', () => {
+  if (seekPend != null) { const t = seekPend; seekPend = null; doSeek(t); return; }
+  seekTo = null;
+  if (want) audio.muted = false;
+});
 on('timeupdate', () => {
   if (audio.seeking) return;
   const t = audio.currentTime, d = t - lastT;
@@ -441,8 +466,8 @@ on('timeupdate', () => {
 on('ended', () => { if (state.current) next(true); });
 // paused by iOS itself (headphones out, Bluetooth gone, a call): keep the spot. Late events from quick
 // pause/play taps must not flip the state back: go by what the element does now.
-on('pause', () => { if (audio.paused && state.current && state.playing && !audio.ended && performance.now() - srcAt > 800) { if (pausedAt == null) pausedAt = audio.currentTime; state.playing = false; emit(); } });
-on('play', () => { if (!audio.paused && state.current && !state.playing && performance.now() - pausedTap > 500) { state.playing = true; emit(); } });
+on('pause', () => { if (audio.paused && want && state.current && !audio.ended && performance.now() - srcAt > 800) { if (pausedAt == null) pausedAt = audio.currentTime; want = false; state.playing = false; emit(); } });
+on('play', () => { if (!audio.paused && want && !state.playing) { state.playing = true; emit(); } });
 on('error', () => { console.warn('audio error', audio.error); });
 window.addEventListener('pagehide', commitListen);
 export const level = () => (state.playing ? 1 : 0);
