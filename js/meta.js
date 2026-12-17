@@ -263,10 +263,19 @@ export async function mp3Fix(blob) {
     if (p + len > n + 4) break;
     // a real frame is followed by another frame (or the end): skips false syncs in junk data
     if (p + len + 2 < n && !(u[p + len] === 0xFF && (u[p + len + 1] & 0xE0) === 0xE0) && frames.length < 3) { p++; continue; }
-    if (!frames.length) { rate = sr; spf = ver === 3 ? 1152 : 576; ver0 = ver; mono = (u[p + 3] >> 6) === 3; }
-    frames.push([p, len, bi]); p += len;
+    frames.push([p, len, bi, ver * 4 + si, (u[p + 3] >> 6) === 3]); p += len;
   }
   if (frames.length < 10) return null;
+  // trust only frames of the file's main format (a false "frame" in tags or junk can have another one),
+  // and only when they cover nearly the whole file — otherwise leave the file and its length alone
+  const cnt = new Map(); for (const f of frames) cnt.set(f[3], (cnt.get(f[3]) || 0) + 1);
+  const key = [...cnt].sort((a, b) => b[1] - a[1])[0][0];
+  const first = frames.findIndex(f => f[3] === key);
+  frames.splice(0, first);
+  for (let i = frames.length - 1; i >= 0; i--) if (frames[i][3] !== key) frames.splice(i, 1);
+  const covered = frames.reduce((a, f) => a + f[1], 0);
+  if (frames.length < 10 || covered < (n - frames[0][0]) * 0.85) return null;
+  { const ver = key >> 2, si = key & 3; rate = SR[ver][si]; spf = ver === 3 ? 1152 : 576; ver0 = ver; mono = frames[0][4]; }
   const [f0, l0] = frames[0];
   const side = ver0 === 3 ? (mono ? 17 : 32) : (mono ? 9 : 17);
   const tagAt = f0 + 4 + side;

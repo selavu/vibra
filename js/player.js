@@ -25,28 +25,19 @@ export function setRecording(on) {
   try { if (navigator.audioSession) navigator.audioSession.type = on ? 'play-and-record' : 'playback'; } catch {}
 }
 
-// A plain player, like Apple Music: no fades anywhere. Pause stops on the tap, play goes on from that spot,
-// a new song starts at once. Three <audio> elements: the one playing, and the next and previous songs
-// already opened in the other two, so switching is only "play the other element".
-const handlers = [];
-const mk = () => {
-  const a = new Audio(); a.preload = 'auto'; a.setAttribute('playsinline', ''); a.crossOrigin = 'anonymous';
-  handlers.forEach(([ev, f]) => a.addEventListener(ev, x => { if (a === audio) f(x); }));
-  return a;
-};
-let els = [mk(), mk(), mk()];
-let audio = els[0];
-export let el = audio;
-const setActive = a => { audio = a; el = a; };
-const holds = new Map();   // element → the track id whose audio it has open
-const objUrls = new Map(); // element → its object URL
+// ======================================================================================================
+// The engine. On iPhone an <audio> element fades out ~0.5 s on every pause and starts ~0.3 s late, and
+// nothing a page does stops that. So songs are decoded into memory and played through Web Audio:
+// pause, play, seek and track changes act on the very same instant, with no fade (like a native app).
+// The <audio> element is kept only for what Web Audio can't do: playing while the app is in the
+// background / the phone is locked (lock-screen controls), the first second of a song that is still
+// being decoded, and very long files (podcasts) that would not fit in memory.
+// ======================================================================================================
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const MAX_DECODE = 9 * 60; // seconds; longer files play on the element only (a decoded minute is ~10 MB)
 
-let ctx = null, filters = [], master = null;
 let cfg = { eqOn: false, eq: PRESETS.flat.slice(), skipSec: 15 };
-let getTrack = () => null;
-let onPlayed = () => {};
-let onMeta = () => {};
-let coverUrl = () => null;
+let getTrack = () => null, onPlayed = () => {}, onMeta = () => {}, coverUrl = () => null;
 const subs = new Set();
 
 export const state = {
@@ -59,16 +50,13 @@ export const state = {
   get current() { return this.queue[this.index] || null; },
 };
 
-let listened = 0, lastT = 0, pausedAt = null, seekTo = null, srcAt = 0, pausedTap = 0;
-const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-
-// The sound is changed first, the screen right after: emits are gathered and sent in the next frame.
+// screen updates are gathered and sent in the next frame: the sound is never held up by a redraw
 let pend = null;
 function emit(kind = 'state') {
   if (pend) { if (kind === 'state') pend = 'state'; return; }
   pend = kind;
   const go = () => { if (!pend) return; const k = pend; pend = null; subs.forEach(f => f(k)); };
-  requestAnimationFrame(go); setTimeout(go, 60); // rAF stops in the background: the timer still delivers
+  requestAnimationFrame(go); setTimeout(go, 60);
 }
 export function subscribe(f) { subs.add(f); return () => subs.delete(f); }
 export function init(opts) {
@@ -76,62 +64,271 @@ export function init(opts) {
   Object.assign(cfg, opts.config || {});
   state.shuffle = !!opts.shuffle; state.repeat = opts.repeat || 'off';
 }
-export function configure(c) {
-  Object.assign(cfg, c); applyEq();
-  if (ctx && !cfg.eqOn) freshEls(false);             // EQ off: back to the direct, instant path at once
-  else if (!ctx && cfg.eqOn && state.current) freshEls(true);
-}
+export function configure(c) { Object.assign(cfg, c); applyEq(); }
 
-// ---------- EQ (Web Audio) — built only while the EQ is on ----------
-let graphFailed = false;
-function ensureGraph() {
-  if (ctx || !cfg.eqOn || graphFailed) return;
+// ---------- Web Audio: context, EQ ----------
+let ctx = null, filters = [], master = null;
+function ac() {
+  if (ctx) return ctx;
   const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) return;
-  try {
-    ctx = new AC();
-    filters = BANDS.map((f, i) => {
-      const b = ctx.createBiquadFilter();
-      b.type = i === 0 ? 'lowshelf' : i === BANDS.length - 1 ? 'highshelf' : 'peaking';
-      b.frequency.value = f; b.Q.value = 1.1; b.gain.value = 0;
-      return b;
-    });
-    filters.reduce((a, b) => (a.connect(b), b));
-    master = ctx.createGain();
-    filters[filters.length - 1].connect(master); master.connect(ctx.destination);
-    for (const e of els) ctx.createMediaElementSource(e).connect(filters[0]);
-    applyEq();
-    ctx.onstatechange = () => { if (ctx && ctx.state !== 'running' && state.playing) ctx.resume().catch(() => {}); };
-  } catch (e) { console.warn('audio graph failed', e); ctx = null; graphFailed = true; }
+  ctx = new AC({ latencyHint: 'interactive' });
+  filters = BANDS.map((f, i) => {
+    const b = ctx.createBiquadFilter();
+    b.type = i === 0 ? 'lowshelf' : i === BANDS.length - 1 ? 'highshelf' : 'peaking';
+    b.frequency.value = f; b.Q.value = 1.1; b.gain.value = 0;
+    return b;
+  });
+  filters.reduce((a, b) => (a.connect(b), b));
+  master = ctx.createGain();
+  filters[filters.length - 1].connect(master); master.connect(ctx.destination);
+  applyEq();
+  // a call, Siri or another app can interrupt it: carry on when we should be playing
+  ctx.onstatechange = () => { if (ctx.state !== 'running' && want && mode === 'wa' && !document.hidden) ctx.resume().catch(() => {}); };
+  return ctx;
 }
-// An element once wired into Web Audio can't leave it: the song moves to fresh elements at the same spot.
-function freshEls(graph) {
-  const t = position(), was = state.playing, id = state.current, url = objUrls.get(audio), src = audio.getAttribute('src');
-  els.forEach(e => { e.pause(); const u = objUrls.get(e); if (u && u !== url) URL.revokeObjectURL(u); });
-  objUrls.clear(); holds.clear();
-  if (ctx) { try { ctx.close(); } catch {} }
-  ctx = null; filters = []; master = null;
-  els = [mk(), mk(), mk()];
-  setActive(els[0]);
-  if (graph) ensureGraph();
-  if (!src || !id) return;
-  if (url) objUrls.set(audio, url);
-  holds.set(audio, id);
-  audio.src = src; srcAt = performance.now(); fresh = true;
-  pausedAt = t;
-  const a = audio;
-  a.addEventListener('loadedmetadata', () => { if (a === audio && Math.abs(a.currentTime - t) > 0.3) try { a.currentTime = t; } catch {} }, { once: true });
-  if (was) play(); // still inside the tap that changed the setting: iOS allows the new element to play
-  schedulePrime();
-}
-export function applyEq() {
-  if (!filters.length) return;
-  filters.forEach((f, i) => { f.gain.value = cfg.eqOn ? (cfg.eq[i] || 0) : 0; });
-}
-export const hasGraph = () => !!ctx;
-const mute = m => { if (master) master.gain.value = m ? 0 : 1; };
+export function applyEq() { filters.forEach((f, i) => { f.gain.value = cfg.eqOn ? (cfg.eq[i] || 0) : 0; }); }
+export const hasGraph = () => false;
 
-// A tiny silent WAV, used to unlock the <audio> elements inside a user gesture (iOS).
+// ---------- decoded songs (current, next, previous) ----------
+const bufs = new Map(); // id → { p: Promise<AudioBuffer|null>, buf }
+function decode(id) {
+  const have = bufs.get(id);
+  if (have) return have.p;
+  const t = getTrack(id);
+  if (!id || (t?.duration || 0) > MAX_DECODE) return Promise.resolve(null);
+  const e = { buf: null, p: null };
+  e.p = (async () => {
+    try {
+      const blob = await db.blob(id);
+      if (!blob) return null;
+      const data = await blob.arrayBuffer();
+      const buf = await new Promise((res, rej) => ac().decodeAudioData(data, res, rej));
+      e.buf = buf;
+      // the decoded length is the true one: correct a wrong stored length (broken file headers)
+      const tr = getTrack(id);
+      if (tr && buf.duration > 1 && (Math.abs((tr.realDur || tr.duration || 0) - buf.duration) > 1)) {
+        tr.realDur = buf.duration; tr.duration = Math.round(buf.duration); onMeta(tr); if (id === state.current) emit('time');
+      }
+      return buf;
+    } catch (err) { console.warn('decode', id, err); return null; }
+  })();
+  bufs.set(id, e);
+  trimBufs();
+  return e.p;
+}
+const bufOf = id => bufs.get(id)?.buf || null;
+const nextIndex = () => state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
+const prevIndex = () => state.index > 0 ? state.index - 1 : state.repeat === 'all' ? state.queue.length - 1 : -1;
+// keep the current song, the next one, and the previous one if memory allows (~11 min of audio in all)
+function trimBufs() {
+  const keep = [state.current, state.queue[nextIndex()], state.queue[prevIndex()]].filter(Boolean);
+  let total = 0;
+  const ok = new Set(keep.filter(id => { const d = bufOf(id)?.duration || getTrack(id)?.duration || 0; if (id !== state.current && total + d > 660) return false; total += d; return true; }));
+  for (const id of [...bufs.keys()]) if (!ok.has(id)) bufs.delete(id);
+}
+let preT = 0;
+function preload() {
+  clearTimeout(preT);
+  preT = setTimeout(async () => {
+    for (const id of [state.queue[nextIndex()], state.queue[prevIndex()]]) {
+      if (!id || id === state.current || bufs.has(id)) continue;
+      const used = [...bufs.values()].reduce((a, e) => a + (e.buf?.duration || 0), 0);
+      if (used + (getTrack(id)?.duration || 240) > 660) continue;
+      await decode(id);
+    }
+    trimBufs();
+  }, 600);
+}
+
+// ---------- the element (background, lock screen, long files, first moment of a new song) ----------
+const media = new Audio();
+media.preload = 'auto'; media.setAttribute('playsinline', '');
+export const el = media;
+let elUrl = null, elId = null;
+async function elLoad(id) {
+  if (elId === id && media.getAttribute('src')) return true;
+  const blob = await db.blob(id);
+  if (!blob || state.current !== id) return false;
+  if (elUrl) URL.revokeObjectURL(elUrl);
+  elUrl = URL.createObjectURL(blob); elId = id;
+  media.src = elUrl;
+  return true;
+}
+// unloading cuts the sound at once (a plain pause() fades out on iPhone)
+function elKill() {
+  if (!media.getAttribute('src')) return;
+  media.muted = true;
+  try { media.pause(); } catch {}
+  media.removeAttribute('src'); media.load();
+  elId = null;
+  if (elUrl) { URL.revokeObjectURL(elUrl); elUrl = null; }
+  media.muted = false;
+}
+function elSeek(t) { const go = () => { try { media.currentTime = t; } catch {} }; media.readyState >= 1 ? go() : media.addEventListener('loadedmetadata', go, { once: true }); }
+
+// ---------- playback ----------
+let mode = 'wa';         // where the current song plays: 'wa' (Web Audio) or 'el' (element)
+let want = false;        // the user wants sound
+let src = null, startAt = 0, offset = 0; // Web Audio: source node, ctx time of position 0, paused position
+let listened = 0, lastPos = 0;
+
+export const position = () => {
+  if (mode === 'el') return media.getAttribute('src') ? (media.seeking && seekTarget != null ? seekTarget : media.currentTime) : offset;
+  return src ? Math.max(0, ctx.currentTime - startAt) : offset;
+};
+let seekTarget = null;
+export const duration = () => {
+  const b = bufOf(state.current);
+  if (b) return b.duration;
+  const t = getTrack(state.current), d = media.duration;
+  if (mode === 'el' && isFinite(d) && d > 0) {
+    // a broken header can make the element think the song is far longer: trust a sane stored length
+    if (t?.realDur && t.realDur > d * 0.35 && t.realDur < d * 0.97) return t.realDur;
+    return d;
+  }
+  return t?.realDur || t?.duration || 0;
+};
+
+function waStop() {
+  if (!src) return;
+  const s = src; src = null; s.onended = null;
+  try { s.stop(); } catch {}
+  try { s.disconnect(); } catch {}
+}
+function waStart(at) {
+  const buf = bufOf(state.current);
+  if (!buf) return false;
+  waStop();
+  const c = ac();
+  if (c.state !== 'running') c.resume().catch(() => {});
+  at = Math.max(0, Math.min(at, buf.duration - 0.05));
+  const s = c.createBufferSource();
+  s.buffer = buf; s.connect(filters[0]);
+  s.onended = () => { if (src !== s) return; src = null; offset = buf.duration; if (want) next(true); };
+  s.start(0, at);
+  src = s; startAt = c.currentTime - at; offset = at; mode = 'wa';
+  return true;
+}
+// move the song that plays on the element over to Web Audio, at the same spot
+// tap: true when called from a tap (iOS lets a tap restart the Web Audio clock)
+function toWA(tap = false) {
+  if (mode !== 'el' || !bufOf(state.current) || document.hidden) return false;
+  if (!tap && want && ac().state !== 'running') return false; // no clock and no tap: stay on the element
+  const at = media.getAttribute('src') ? media.currentTime : offset;
+  elKill();
+  mode = 'wa'; offset = at;
+  if (want) waStart(at);
+  return true;
+}
+
+export function play() {
+  const id = state.current;
+  if (!id) return;
+  want = true; state.playing = true;
+  if (mode === 'wa' && bufOf(id) && !document.hidden) waStart(offset);
+  else if (!toWA(true)) playOnElement(id);
+  emit(); tick();
+}
+async function playOnElement(id) {
+  const at = position();
+  mode = 'el';
+  if (!(await elLoad(id)) || !want || state.current !== id) return;
+  if (Math.abs(media.currentTime - at) > 0.3) elSeek(at);
+  media.muted = false;
+  media.play().catch(e => { console.warn(e); if (want && state.current === id && mode === 'el') { want = false; state.playing = false; emit(); } });
+  // once decoded, carry on through Web Audio (instant controls from then on)
+  decode(id).then(b => { if (b && state.current === id && mode === 'el' && !document.hidden) toWA(); });
+}
+export function pause() {
+  want = false; state.playing = false;
+  if (mode === 'wa') { offset = position(); waStop(); }
+  else if (bufOf(state.current) && !document.hidden) { offset = media.currentTime; elKill(); mode = 'wa'; }
+  else { offset = media.currentTime; media.pause(); }
+  emit(); saveListen();
+}
+export function toggle() { state.playing ? pause() : play(); }
+export function stop() { want = false; state.playing = false; waStop(); elKill(); emit(); }
+export function seek(t) {
+  if (!state.current || !isFinite(t)) return;
+  t = Math.max(0, Math.min(t, (duration() || Infinity) - 0.05));
+  lastPos = t;
+  if (mode === 'el' && !toWA(true)) { seekTarget = t; elSeek(t); offset = t; }
+  else { offset = t; if (want) waStart(t); }
+  emit('time');
+}
+export function skip(dir) { if (state.current) seek(position() + dir * (+cfg.skipSec || 15)); }
+
+let loadTok = 0;
+async function load(i, autoplay = true) {
+  const tok = ++loadTok;
+  saveListen(); listened = 0;
+  state.index = i;
+  const id = state.current;
+  if (!id) { stop(); return; }
+  waStop(); elKill();
+  offset = 0; lastPos = 0; seekTarget = null;
+  mode = bufOf(id) ? 'wa' : 'el';
+  updateSession();
+  if (autoplay) play(); else { want = false; state.playing = false; emit(); }
+  if (!autoplay) await decode(id).then(b => { if (tok === loadTok && b) mode = 'wa'; });
+  preload();
+  fixLater([id]);
+  if (tok !== loadTok) return;
+}
+
+// background / lock screen: the element takes over; back in the app: Web Audio again
+document.addEventListener('visibilitychange', () => {
+  const id = state.current;
+  if (!id) return;
+  if (document.hidden) {
+    if (mode !== 'wa' || !want) return;
+    const at = position();
+    mode = 'el';
+    elLoad(id).then(ok => {
+      if (!ok || state.current !== id || !want) { if (want) { mode = 'wa'; } return; }
+      elSeek(at + 0.05);
+      media.play().then(() => waStop(), () => { mode = 'wa'; }); // if iOS refuses, Web Audio keeps going
+    });
+  } else if (mode === 'el' && want) {
+    // back in the app: Web Audio again, once its clock runs (iOS may have paused it in the background)
+    const c = ac();
+    const go = () => { if (c.state === 'running' && state.current === id && mode === 'el') toWA(); };
+    Promise.all([decode(id), c.state === 'running' ? null : c.resume().catch(() => {})]).then(go);
+  }
+});
+
+// ---------- time, listening stats, lock-screen position ----------
+let tickT = 0;
+function tick() {
+  clearInterval(tickT);
+  tickT = setInterval(() => {
+    if (!state.playing) { clearInterval(tickT); return; }
+    const p = position(), d = p - lastPos;
+    if (d > 0 && d < 2.5) listened += d;
+    lastPos = p;
+    emit('time');
+    const dur = duration();
+    // element with a header that claims extra length (silence after the song): end on time
+    if (mode === 'el' && dur && p >= dur - 0.05 && media.duration > dur * 1.04) { next(true); return; }
+    if ('mediaSession' in navigator && dur) { try { navigator.mediaSession.setPositionState({ duration: dur, position: Math.min(p, dur), playbackRate: 1 }); } catch {} }
+  }, 250);
+}
+function saveListen() {
+  const id = state.current;
+  if (id && listened > 1) {
+    const t = getTrack(id);
+    onPlayed(id, listened, listened >= Math.min(30, (t?.duration || 60) * 0.5));
+  }
+  listened = 0;
+}
+window.addEventListener('pagehide', saveListen);
+
+media.addEventListener('ended', () => { if (mode === 'el' && want) next(true); });
+media.addEventListener('seeked', () => { seekTarget = null; });
+// paused by iOS itself (headphones out, Bluetooth gone, a call)
+media.addEventListener('pause', () => { if (mode === 'el' && want && media.getAttribute('src') && !media.ended && media.paused) { want = false; state.playing = false; offset = media.currentTime; emit(); } });
+
+// ---------- iPhone: unlock sound inside the first tap ----------
 function silentWav() {
   const n = 800, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
   const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -142,55 +339,30 @@ function silentWav() {
 }
 let unlocked = false;
 export function unlock() {
-  ensureGraph();
-  if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
+  const c = ac();
+  if (c.state !== 'running' && (want || !unlocked)) c.resume().catch(() => {});
   if (unlocked) return;
   unlocked = true;
-  // iOS lets an element play without a tap later only if it played once inside a tap: unlock the spares
-  for (const e of els) {
-    if (e === audio && e.src) continue;
-    const u = silentWav();
-    holds.delete(e); objUrls.delete(e);
-    e.src = u;
-    e.play().then(() => { if (e.src === u) e.pause(); }).catch(() => { unlocked = false; });
+  // a silent blip in a tap: iOS lets Web Audio and the element play later without one
+  try { const b = c.createBuffer(1, 1, 22050), s = c.createBufferSource(); s.buffer = b; s.connect(c.destination); s.start(0); } catch {}
+  if (!media.getAttribute('src')) {
+    const u = silentWav(); media.src = u;
+    media.play().then(() => { if (media.src === u) { media.pause(); media.removeAttribute('src'); media.load(); } }).catch(() => { unlocked = false; });
   }
-  setTimeout(schedulePrime, 300);
 }
 
-function commitListen() {
-  const id = state.current;
-  if (id && listened > 1) {
-    const t = getTrack(id);
-    const need = Math.min(30, (t?.duration || 60) * 0.5);
-    onPlayed(id, listened, listened >= need);
-  }
-  listened = 0;
-}
-
-// The true length: a broken MP3 header can make the browser think the song is twice as long.
-const trueDur = () => {
-  const d = audio.duration, t = getTrack(state.current);
-  const r = t?.realDur;
-  if (r && (!isFinite(d) || !d || d > r * 1.04)) return r;
-  const c = t?.duration;
-  if (!r && c > 20 && t.source !== 'file' && isFinite(d) && d > c * 1.5) return c;
-  return isFinite(d) && d ? d : (t?.duration || 0);
-};
-export const duration = trueDur;
-
-// ---------- file repair, in the background (never holds up playback) ----------
-// YouTube's fragmented M4A → plain MP4, MP3 without a seek table → with one: iPhone then seeks at once.
+// ---------- file repair in the background (true lengths, fast seeking on the element) ----------
 const fixQ = []; let fixing = false;
 export function fixLater(ids) {
-  for (const id of ids) { const t = getTrack(id); if (t && !(t.mp3chk >= 3) && !fixQ.includes(id)) fixQ.push(id); }
+  for (const id of ids) { const t = getTrack(id); if (t && !(t.mp3chk >= 4) && !fixQ.includes(id)) fixQ.push(id); }
   if (!fixing) runFix();
 }
 async function runFix() {
   fixing = true;
   while (fixQ.length) {
     const id = fixQ.shift(), t = getTrack(id);
-    if (!t || t.mp3chk >= 3) continue;
-    await new Promise(r => setTimeout(r, 400));
+    if (!t || t.mp3chk >= 4) continue;
+    await new Promise(r => setTimeout(r, 500));
     try {
       const blob = await db.blob(id);
       if (!blob) continue;
@@ -198,150 +370,27 @@ async function runFix() {
       if (/mp4|m4a|aac|quicktime/.test(ty)) {
         const f = await mp4Flat(blob);
         if (f) { t.realDur = f.dur; t.duration = Math.round(f.dur); t.size = f.blob.size; await db.put('audio', { id, blob: f.blob }); }
-        else { const d = await mp4Dur(blob); if (d > 1) { t.realDur = d; t.duration = Math.round(d); } }
       } else if (/mpeg|mp3/.test(ty)) {
         const f = await mp3Fix(blob);
         if (f) { t.realDur = f.dur; t.duration = Math.round(f.dur); if (f.blob) await db.put('audio', { id, blob: f.blob }); }
+        else delete t.realDur; // could not read it reliably: don't keep a guessed length
       }
-      t.mp3chk = 3; onMeta(t);
+      t.mp3chk = 4; onMeta(t);
       if (id === state.current) emit('time');
     } catch (e) { console.warn('fix', e); }
   }
   fixing = false;
 }
 
-// ---------- loading ----------
-// how the file reaches the <audio> element: 'blob' (object URL) or 'sw' (the service worker serves it
-// like a normal web file, with byte ranges — what online players do)
-let engine = localStorage.getItem('vibra.engine') || 'blob';
-export const getEngine = () => engine;
-export function reopen() { freshEls(!!cfg.eqOn); }
-export function setEngine(v) { engine = v; localStorage.setItem('vibra.engine', v); holds.clear(); }
-let srcN = 0;
-export const swUrl = (id, n = ++srcN) => `__audio/${encodeURIComponent(id)}?n=${n}`;
-function setSrc(e, id, blob) {
-  const old = objUrls.get(e);
-  if (engine === 'sw' && navigator.serviceWorker?.controller) {
-    objUrls.delete(e); holds.set(e, id); e.src = swUrl(id);
-    if (old) URL.revokeObjectURL(old);
-    return;
-  }
-  const url = URL.createObjectURL(blob);
-  objUrls.set(e, url); holds.set(e, id);
-  e.src = url;
-  if (old) URL.revokeObjectURL(old);
-}
-const nextIndex = () => state.repeat === 'one' ? state.index : state.index + 1 < state.queue.length ? state.index + 1 : state.repeat === 'all' ? 0 : -1;
-const prevIndex = () => state.index > 0 ? state.index - 1 : state.repeat === 'all' ? state.queue.length - 1 : -1;
-// open the next and previous songs in the spare elements
-let primeT = 0;
-function schedulePrime() { clearTimeout(primeT); primeT = setTimeout(primeAround, 250); }
-async function primeAround() {
-  const want = [state.queue[nextIndex()], state.queue[prevIndex()]].filter((id, i, a) => id && id !== state.current && a.indexOf(id) === i);
-  for (const id of want) {
-    const spares = els.filter(e => e !== audio);
-    if (spares.some(e => holds.get(e) === id)) continue;
-    const e = spares.find(x => !want.includes(holds.get(x)));
-    if (!e) break;
-    const blob = await db.blob(id);
-    if (!blob || e === audio || state.current === id) continue;
-    e.pause(); setSrc(e, id, blob);
-  }
-  fixLater(want);
-}
+// kept for the settings screen (the old diagnostic); playback no longer depends on them
+export const getEngine = () => 'wa';
+export function setEngine() {}
+export function reopen() {}
+export const swUrl = id => `__audio/${encodeURIComponent(id)}`;
+export const level = () => (state.playing ? 1 : 0);
+export const _debug = () => ({ ctx, master, mode, bufs: [...bufs.keys()] });
 
-let loadTok = 0;
-async function load(i, autoplay = true) {
-  const tok = ++loadTok;
-  pausedAt = null; seekTo = null;
-  commitListen();
-  state.index = i;
-  const id = state.current;
-  if (!id) { stop(); return; }
-  const old = audio;
-  let e = els.find(x => holds.get(x) === id && x.src);
-  if (!e) {
-    emit(); // the screen changes at once, the sound follows
-    const blob = await db.blob(id);
-    if (tok !== loadTok) return;
-    if (!blob) { console.warn('missing audio', id); return next(true); }
-    e = old;
-    setSrc(e, id, blob);
-  } else if (e.currentTime > 0.05) { try { e.currentTime = 0; } catch {} }
-  if (e !== old) { old.muted = true; old.pause(); }
-  setActive(e);
-  srcAt = performance.now(); lastT = 0; fresh = true;
-  updateSession();
-  if (autoplay) play(); else { state.playing = false; emit(); }
-  emit();
-  schedulePrime();
-  fixLater([id]);
-}
-
-// iPhone fades the sound out on pause()/seek by itself, and runs every play/pause/seek one after another, so
-// fast taps used to pile up and play out later. Here: `muted` cuts the sound on the tap (it acts at once),
-// and the element gets only the last wish — taps in a burst are merged, never queued.
-let want = false, lastOp = 0, opT = 0, fresh = false; // fresh: a new song was put in, start it
-function apply() {
-  clearTimeout(opT);
-  const gap = performance.now() - lastOp;
-  if (gap < 180) { opT = setTimeout(apply, 180 - gap); return; }
-  const a = audio;
-  if (want && (a.paused || fresh)) {
-    lastOp = performance.now(); fresh = false;
-    const w = pausedAt;
-    if (w != null && Math.abs(a.currentTime - w) > 1) doSeek(w); // iOS reset a paused song to the start
-    a.muted = false;
-    a.play().then(() => { if (a === audio && want) pausedAt = null; })
-      .catch(e => { console.warn(e); if (a === audio && want && a.paused) { want = false; state.playing = false; emit(); } });
-  } else if (!want && !a.paused) {
-    lastOp = performance.now();
-    a.pause();
-  }
-}
-// every tap seeks at once (a newer seek simply replaces a running one): the sound follows each tap
-function doSeek(t) {
-  try { audio.currentTime = t; } catch {}
-  if (!audio.seeking) seekTo = null;
-}
-function setTime(t) { seekTo = t; lastT = t; doSeek(t); }
-// while paused it is exactly where pause was pressed; while a seek runs, where it is going
-export const position = () => pausedAt ?? seekTo ?? audio.currentTime;
-
-export function play() {
-  if (!state.current) return;
-  ensureGraph();
-  if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-  want = true; state.playing = true;
-  mute(false);
-  if (!audio.paused) { audio.muted = false; pausedAt = null; } // still going (muted): sound back at once
-  els.forEach(e => { if (e !== audio && !e.paused) { e.muted = true; e.pause(); } });
-  apply();
-  emit();
-}
-export function pause() {
-  pausedTap = performance.now();
-  if (pausedAt == null) pausedAt = position();
-  want = false; state.playing = false;
-  audio.muted = true; mute(true); // silence on the tap
-  apply();
-  emit();
-}
-export function toggle() { state.playing ? pause() : (state.current ? play() : null); }
-export function stop() { want = false; clearTimeout(opT); els.forEach(e => e.pause()); state.playing = false; emit(); }
-export function seek(t) {
-  if (!state.current || !isFinite(t)) return;
-  t = Math.max(0, t);
-  if (!state.playing) pausedAt = t;
-  setTime(t);
-  emit('time');
-}
-export function skip(dir) {
-  if (!state.current) return;
-  const d = trueDur();
-  seek(Math.max(0, Math.min(d ? d - 0.3 : Infinity, position() + dir * (+cfg.skipSec || 15))));
-}
-
+// ---------- queue ----------
 export function setQueue(ids, start = 0, { shuffle } = {}) {
   ids = ids.slice();
   if (shuffle !== undefined) state.shuffle = shuffle;
@@ -356,11 +405,11 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
 }
 export function next(auto = false) {
   if (!state.queue.length) return;
-  if (auto && state.repeat === 'one') { pausedAt = null; setTime(0); return play(); }
+  if (auto && state.repeat === 'one') { seek(0); if (!want) play(); else if (mode === 'el') { elSeek(0); media.play().catch(() => {}); } return; }
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;
-    else { commitListen(); stop(); pausedAt = 0; setTime(0); return; }
+    else { saveListen(); pause(); offset = 0; waStop(); emit('time'); return; }
   }
   return load(i, true);
 }
@@ -375,11 +424,7 @@ export async function restore(queue, index, t) {
   if (!q.length) return;
   state.queue = q; state.original = q.slice();
   await load(clampIdx(index, q.length), false);
-  if (t > 0) {
-    const set = () => { try { audio.currentTime = t; lastT = t; emit('time'); } catch {} };
-    pausedAt = t;
-    audio.readyState >= 1 ? set() : audio.addEventListener('loadedmetadata', set, { once: true });
-  }
+  if (t > 0) { offset = t; lastPos = t; emit('time'); }
 }
 const clampIdx = (i, n) => Math.max(0, Math.min(n - 1, i | 0));
 export function toggleShuffle() {
@@ -395,29 +440,30 @@ export function toggleShuffle() {
     state.queue = state.original.concat(extra);
     state.index = Math.max(0, state.queue.indexOf(cur));
   }
-  emit(); schedulePrime();
+  emit(); preload();
 }
-export function setRepeat(v) { state.repeat = v; emit(); }
+export function setRepeat(v) { state.repeat = v; emit(); preload(); }
 export function cycleRepeat() {
   state.repeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
-  emit();
+  emit(); preload();
 }
 export function addToQueue(ids) {
   if (!state.queue.length) return setQueue(ids, 0);
-  state.queue.push(...ids); state.original.push(...ids); emit();
+  state.queue.push(...ids); state.original.push(...ids); emit(); preload();
 }
 export function playNext(ids) {
   if (!state.queue.length) return setQueue(ids, 0);
-  state.queue.splice(state.index + 1, 0, ...ids); state.original.push(...ids); emit();
+  state.queue.splice(state.index + 1, 0, ...ids); state.original.push(...ids); emit(); preload();
 }
 export function removeFromQueue(i) {
   if (i === state.index) return;
   state.queue.splice(i, 1);
   if (i < state.index) state.index--;
-  emit();
+  emit(); preload();
 }
 export function forget(id) {
   // track was deleted from library
+  bufs.delete(id);
   const i = state.queue.indexOf(id);
   if (i < 0) return;
   if (i === state.index) { stop(); state.queue.splice(i, 1); state.index = Math.min(i, state.queue.length - 1); if (state.index >= 0) load(state.index, false); else { emit(); } }
@@ -446,36 +492,7 @@ if ('mediaSession' in navigator) {
   h('nexttrack', () => next());
   h('previoustrack', () => prev());
   h('seekto', e => seek(e.seekTime));
-  // no seekbackward/seekforward: with them iOS shows ±skip instead of next/previous on the lock screen,
-  // and headphone / car buttons stop switching songs
+  // no seekbackward/seekforward: with them iOS shows ±skip instead of next/previous on the lock screen
   h('seekbackward', null);
   h('seekforward', null);
 }
-
-// listeners on every element, acting only for the current one
-const on = (ev, f) => { handlers.push([ev, f]); els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); })); };
-on('seeked', () => { if (!audio.seeking) seekTo = null; });
-// never stay silent by mistake: whenever the song really plays and should be heard, unmute
-on('playing', () => { if (want) audio.muted = false; });
-on('timeupdate', () => {
-  if (audio.seeking) return;
-  const t = audio.currentTime, d = t - lastT;
-  if (d > 0 && d < 2.5 && !audio.paused) listened += d;
-  lastT = t;
-  emit('time');
-  const dur = trueDur();
-  if (!state.playing || !dur) return;
-  // the browser thinks the file is longer than the sound in it: end on time
-  if (dur - t <= 0.05 && audio.duration > dur * 1.04) { next(true); return; }
-  if ('mediaSession' in navigator) {
-    try { navigator.mediaSession.setPositionState({ duration: dur, position: Math.min(t, dur), playbackRate: 1 }); } catch {}
-  }
-});
-on('ended', () => { if (state.current) next(true); });
-// paused by iOS itself (headphones out, Bluetooth gone, a call): keep the spot. Late events from quick
-// pause/play taps must not flip the state back: go by what the element does now.
-on('pause', () => { if (audio.paused && want && state.current && !audio.ended && performance.now() - srcAt > 800) { if (pausedAt == null) pausedAt = audio.currentTime; want = false; state.playing = false; emit(); } });
-on('play', () => { if (!audio.paused && want && !state.playing) { state.playing = true; emit(); } });
-on('error', () => { console.warn('audio error', audio.error); });
-window.addEventListener('pagehide', commitListen);
-export const level = () => (state.playing ? 1 : 0);

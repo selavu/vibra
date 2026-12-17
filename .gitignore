@@ -1,2 +1,5 @@
 .DS_Store
 .claude/
+ScreenRecording*
+*.MP4
+*.mov
