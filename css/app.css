@@ -80,6 +80,11 @@
 [data-theme="y2016"] .hdr .ibtn { color: #fff4ea; background: rgba(60, 25, 20, .22); }
 [data-theme="y2016"] .hdr h1, [data-theme="y2016"] .hdr h2 { text-shadow: 0 1px 12px rgba(120, 50, 30, .35); }
 [data-theme="y2016"] .chip.on, [data-theme="y2016"] .btn.primary { color: #2a1a16; }
+/* windows that open over everything (menus, queue, messages) are solid: nothing shows through them */
+[data-theme="y2016"] .sheet { background: linear-gradient(180deg, #3a2226, #24171b 60%, #1d1316); }
+[data-theme="y2016"] .sheet .grab { background: rgba(255, 236, 220, .25); }
+[data-theme="y2016"] .toast { background: #3a2427; border-color: rgba(255, 222, 196, .18); }
+[data-theme="y2016"] .backdrop { background: rgba(20, 10, 10, .55); }
 
 [data-theme="mono"] .btn.primary, [data-theme="mono"] .fab, [data-theme="mono"] .bigplay { color: #000 }
 

@@ -16,7 +16,9 @@ export function kindOf(file) {
 
 // Build a track record from a blob. Returns { track, blob }.
 export async function makeTrack(file, { source = 'file', fileName, meta = {} } = {}) {
-  const name = fileName || file.name || 'track';
+  let name = fileName || file.name || 'track';
+  // names like "%D0%90%D0%BD..." (a link's encoded Russian name): make them readable
+  if (/%[0-9a-f]{2}/i.test(name)) { try { name = decodeURIComponent(name); } catch {} }
   const e = ext(name);
   const isVideo = kindOf({ name, type: file.type }) === 'video';
   let blob = file;

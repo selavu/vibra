@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.9.0';
+const VERSION = '1.9.1';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -26,6 +26,8 @@ const DEFAULTS = {
     if (!o.theme || o.theme === 'dark' || o.theme === 'auto') o.theme = 'y2016';
     localStorage.setItem('vibra.settings', JSON.stringify(o));
   }
+  // v1.9.1: the plain dark theme is gone (2016 is the dark one now); «Авто» follows iOS: light or black & white
+  if (o && o.theme === 'dark') { o.theme = 'y2016'; localStorage.setItem('vibra.settings', JSON.stringify(o)); }
 }
 const S = {
   tracks: new Map(),
@@ -94,7 +96,8 @@ function coverHTML(t, cls = '') {
 const mq = matchMedia('(prefers-color-scheme: light)');
 function applyTheme() {
   let th = S.set.theme;
-  if (th === 'system') th = mq.matches ? 'light' : 'dark';
+  if (th === 'system') th = mq.matches ? 'light' : 'mono';
+  if (th === 'dark') th = 'y2016';
   document.documentElement.dataset.theme = th;
   const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
   $('meta[name=theme-color]').setAttribute('content', bg || '#0b0b10');
@@ -180,7 +183,11 @@ function pickFiles({ accept = '', multiple = true } = {}) {
 // ---------------- library ops ----------------
 async function loadAll() {
   const [tracks, pls] = await Promise.all([db.all('tracks'), db.all('playlists')]);
-  tracks.forEach(t => S.tracks.set(t.id, t));
+  tracks.forEach(t => {
+    S.tracks.set(t.id, t);
+    // titles saved as "%D0%90%D0%BD..." (an encoded file name): make them readable once
+    if (/%[0-9a-f]{2}/i.test(t.title || '')) { try { t.title = decodeURIComponent(t.title); db.put('tracks', t); } catch {} }
+  });
   S.playlists = pls.sort((a, b) => a.createdAt - b.createdAt);
 }
 async function saveTrack(t) { S.tracks.set(t.id, t); await db.put('tracks', t); }
@@ -794,7 +801,7 @@ function settingsView() {
   <div class="sec">${T('look')}</div>
   <div class="group">
     <div class="cell col"><div class="row"><span class="ico">${icon('globe')}</span><span class="lbl">${T('language')}</span></div>${seg('lang', LANGS)}</div>
-    <div class="cell col"><div class="row"><span class="ico">${icon('moon')}</span><span class="lbl">${T('theme')}</span></div>${seg('theme', [['y2016', '2016'], ['dark', T('th_dark')], ['light', T('th_light')], ['mono', T('th_monoS')], ['system', T('th_auto')]])}</div>
+    <div class="cell col"><div class="row"><span class="ico">${icon('moon')}</span><span class="lbl">${T('theme')}</span></div>${seg('theme', [['y2016', '2016'], ['light', T('th_light')], ['mono', T('th_monoS')], ['system', T('th_auto')]])}</div>
     ${sw('haptics', T('haptics'), 'vibrate', T('hapticsSub'))}
   </div>
   <div class="sec">${T('playback')}</div>
