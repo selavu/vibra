@@ -7,21 +7,23 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.7.2';
+const VERSION = '1.8.0';
 
 // ---------------- state ----------------
 const DEFAULTS = {
   lang: (navigator.language || 'ru').startsWith('ru') || (navigator.language || '').startsWith('uk') ? 'ru' : 'en',
-  theme: 'dark', haptics: true, rise: true, riseSec: 0.6, xfade: 3, skipSec: 15, audioFx: false, resume: true, bottomAdj: 0, v: 3,
+  theme: 'y2016', haptics: true, skipSec: 15, audioFx: false, resume: true, bottomAdj: 0, v: 4,
   eqOn: false, eq: P.PRESETS.flat.slice(), eqPreset: 'flat',
   autoLyrics: true, whisper: 'Xenova/whisper-base', aiLang: 'auto',
   sortKey: 'addedAt', sortDir: 'desc', shuffle: false, repeat: 'all',
 };
-{ // v1.7.1: "smoothness" split into the rise after pause and the song-to-song blend
+{ // v1.8: a plain player — no fades at all; the EQ (it slows every button on iPhone) is switched off once;
+  // the new 2016 theme becomes the main one
   const o = JSON.parse(localStorage.getItem('vibra.settings') || 'null');
-  if (o && o.xfade === undefined && 'fadeIn' in o) {
-    o.xfade = o.fadeIn ? Math.min(12, Math.max(1, Math.round((o.fadeSec || 1.5) * 2 * 2) / 2)) : 0;
-    o.rise = true; o.riseSec = 0.6; delete o.fadeIn; delete o.fadeSec;
+  if (o && (o.v || 0) < 4) {
+    for (const k of ['fadeIn', 'fadeSec', 'rise', 'riseSec', 'xfade']) delete o[k];
+    o.eqOn = false; o.v = 4;
+    if (!o.theme || o.theme === 'dark' || o.theme === 'auto') o.theme = 'y2016';
     localStorage.setItem('vibra.settings', JSON.stringify(o));
   }
 }
@@ -67,9 +69,21 @@ function coverUrl(t) {
   coverCache.set(t.id, { blob: t.cover, url });
   return url;
 }
-function gradFor(id) { const h = hashHue(id || 'x'); return `linear-gradient(135deg,hsl(${h} 70% 48%),hsl(${(h + 55) % 360} 75% 34%))`; }
+function gradFor(id) {
+  const h = hashHue(id || 'x');
+  // 2016 theme: only sunset colours (gold, peach, coral, dusty rose), faded like film
+  if (document.documentElement.dataset.theme === 'y2016') { const w = [18, 28, 38, 350, 8, 335][h % 6]; return `linear-gradient(135deg,hsl(${w} 70% 66%),hsl(${(w + 340) % 360} 45% 38%))`; }
+  return `linear-gradient(135deg,hsl(${h} 70% 48%),hsl(${(h + 55) % 360} 75% 34%))`;
+}
 // swap a button's icon without removing the rest of it (the haptic switch inside stays)
 function setIcon(btn, name) { const sv = btn.querySelector(':scope > svg'); if (sv) sv.outerHTML = icon(name); else btn.insertAdjacentHTML('afterbegin', icon(name)); }
+// the play/pause icon changes on the tap itself, not a frame later
+function syncPlayIcons() {
+  const n = P.state.playing ? 'pause' : 'play', m = $('#mini');
+  const tg = m?.querySelector('[data-a=toggle]'); if (tg) { setIcon(tg, n); m._pl = P.state.playing; }
+  const b = $('.bigplay'); if (b) setIcon(b, n);
+  $('.full')?.classList.toggle('paused', !P.state.playing);
+}
 function coverHTML(t, cls = '') {
   const u = coverUrl(t);
   if (u) return `<div class="cov ${cls}" style="background:${gradFor(t?.id)}">${icon('music')}<img src="${u}" alt="" decoding="async" onerror="this.remove()"></div>`;
@@ -175,6 +189,7 @@ async function savePl(p) { await db.put('playlists', p); }
 async function addItems(items) {
   for (const { track, blob } of items) {
     await db.addTrack(track, blob);
+    setTimeout(() => P.fixLater([track.id]), 1500);
     S.tracks.set(track.id, track);
   }
   autoLyrics(items.map(i => i.track));
@@ -779,7 +794,7 @@ function settingsView() {
   <div class="sec">${T('look')}</div>
   <div class="group">
     <div class="cell col"><div class="row"><span class="ico">${icon('globe')}</span><span class="lbl">${T('language')}</span></div>${seg('lang', LANGS)}</div>
-    <div class="cell col"><div class="row"><span class="ico">${icon('moon')}</span><span class="lbl">${T('theme')}</span></div>${seg('theme', [['dark', T('th_dark')], ['light', T('th_light')], ['mono', T('th_monoS')], ['system', T('th_auto')]])}</div>
+    <div class="cell col"><div class="row"><span class="ico">${icon('moon')}</span><span class="lbl">${T('theme')}</span></div>${seg('theme', [['y2016', '2016'], ['dark', T('th_dark')], ['light', T('th_light')], ['mono', T('th_monoS')], ['system', T('th_auto')]])}</div>
     ${sw('haptics', T('haptics'), 'vibrate', T('hapticsSub'))}
   </div>
   <div class="sec">${T('playback')}</div>
@@ -792,10 +807,6 @@ function settingsView() {
   <div class="sec">${T('soundSec')}</div>
   <div class="group">
     <button class="cell" data-a="eq"><span class="ico">${icon('eq')}</span><span class="lbl">${T('eq')}</span><span class="val">${st.eqOn ? T('pr_' + st.eqPreset) : T('off')}</span>${icon('right', 'chev')}</button>
-    ${sw('rise', T('rise'), 'wave', T('riseSub'))}
-    ${st.rise ? slider('riseSec', T('riseSec'), 0.2, 3, 0.1, st.riseSec) : ''}
-    ${slider('xfade', T('xfade'), 0, 12, 0.5, st.xfade, T('xfadeSub'))}
-    ${IOS && !st.eqOn && (st.rise || st.xfade > 0) ? `<div class="muted" style="font-size:12.5px;padding:6px 2px">${T('iosFadeNote')}</div>` : ''}
   </div>
   <div class="sec">${T('screenSec')}</div>
   <div class="group">
@@ -1353,7 +1364,7 @@ const A = {
   tab: d => { tap(); S.tab = d.tab; S.stack = []; S.sel = null; render(); $('#view').scrollTop = 0; },
   back: () => { tap(); S.stack.pop(); S.sel = null; render(); },
   open: d => { tap(); S.stack.push({ type: d.type, id: d.id }); render(); },
-  toggle: () => { P.toggle(); tap(); },
+  toggle: () => { P.toggle(); syncPlayIcons(); tap(); },
   next: () => { P.next(); tap(); },
   skipB: () => { P.skip(-1); tap(); },
   skipF: () => { P.skip(1); tap(); },
@@ -1531,29 +1542,18 @@ document.addEventListener('input', e => {
     S.set.bottomAdj = +e.target.value; e.target.style.setProperty('--p', (S.set.bottomAdj + 40) / 80 * 100 + '%');
     $('#badjval').textContent = (S.set.bottomAdj > 0 ? '+' : '') + S.set.bottomAdj + ' px'; saveSet(); fitScreen();
   }
-  if (k === 'riseSec' || k === 'xfade') {
-    const r = e.target, v = +r.value; S.set[k] = v;
-    r.style.setProperty('--p', (v - r.min) / (r.max - r.min) * 100 + '%');
-    $('#val_' + k).textContent = secLabel(k, v); saveSet(); P.configure({ [k]: v });
-  }
 });
 document.addEventListener('change', e => {
-  const k = e.target.dataset?.set; if (!k || k === 'riseSec' || k === 'xfade' || k === 'bottomAdj') return;
+  const k = e.target.dataset?.set; if (!k || k === 'bottomAdj') return;
   const v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
   setSetting(k, v);
 });
 
-const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const secLabel = (k, v) => k === 'xfade' && !v ? T('off') : v.toFixed(1) + ' ' + T('sec');
-function slider(k, label, min, max, step, v, sub) {
-  return `<div class="cell col"><div class="row"><span class="ico">${icon('clock')}</span><span class="lbl">${label}</span><span class="val" id="val_${k}">${secLabel(k, v)}</span></div><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-set="${k}" style="--p:${(v - min) / (max - min) * 100}%">${sub ? `<div class="muted" style="font-size:12.5px;margin-top:2px">${sub}</div>` : ''}</div>`;
-}
 function setSetting(k, v) {
   S.set[k] = v; saveSet(); tap();
   if (k === 'lang') setLang(v);
   if (k === 'theme') applyTheme();
   if (k === 'haptics') setHaptics(v);
-  if (k === 'rise') P.configure({ rise: v });
   if (k === 'skipSec') { S.set.skipSec = Math.max(1, Math.min(600, Math.round(+v) || 15)); saveSet(); P.configure({ skipSec: S.set.skipSec }); render(); }
   if (k === 'repeat') P.setRepeat(v);
   if (k === 'audioFx') {
@@ -1632,12 +1632,14 @@ async function boot() {
   await loadAll();
   P.init({
     getTrack: tr, onPlayed, coverUrl, onMeta: t => saveTrack(t),
-    config: { rise: S.set.rise, riseSec: S.set.riseSec, xfade: S.set.xfade, skipSec: S.set.skipSec || 15, eqOn: S.set.eqOn, eq: S.set.eq },
+    config: { skipSec: S.set.skipSec || 15, eqOn: S.set.eqOn, eq: S.set.eq },
     shuffle: S.set.shuffle, repeat: S.set.repeat,
   });
   render();
   if (S.set.resume) {
     try { const n = JSON.parse(localStorage.getItem('vibra.now') || 'null'); if (n?.queue?.length) await P.restore(n.queue, n.index, n.t); } catch {}
+    // repair every downloaded file in the background (fast seeking on iPhone, true lengths)
+    setTimeout(() => P.fixLater([...S.tracks.keys()]), 6000);
   }
   try { if (navigator.storage?.persist && !(await navigator.storage.persisted())) navigator.storage.persist(); } catch {}
   registerSW(() => !P.state.playing, () => saveNow(true));
