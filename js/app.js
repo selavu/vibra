@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.8.1';
+const VERSION = '1.8.2';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -807,6 +807,7 @@ function settingsView() {
   <div class="sec">${T('soundSec')}</div>
   <div class="group">
     <button class="cell" data-a="eq"><span class="ico">${icon('eq')}</span><span class="lbl">${T('eq')}</span><span class="val">${st.eqOn ? T('pr_' + st.eqPreset) : T('off')}</span>${icon('right', 'chev')}</button>
+    <button class="cell" data-a="diag"><span class="ico">${icon('clock')}</span><span class="lbl">Проверка плеера<div class="muted sub">Замер задержек паузы и перемотки на этом телефоне</div></span>${icon('right', 'chev')}</button>
   </div>
   <div class="sec">${T('screenSec')}</div>
   <div class="group">
@@ -835,6 +836,75 @@ function settingsView() {
   <div class="sec">${T('about')}</div>
   <div class="card"><div class="logo" style="margin-bottom:10px"><img src="icons/icon.svg" alt=""><b style="font-size:20px">Vibra</b><span class="pill">${T('version')} ${VERSION}</span></div>
     <p>${T('aboutText')}</p><h3>${icon('phone')} ${T('install')}</h3><p style="margin:0">${T('installText')}</p></div>`;
+}
+// ---------------- player check: real numbers from this phone ----------------
+function diagSheet() {
+  const engBtns = () => [['blob', 'Способ A'], ['sw', 'Способ B']].map(([v, l]) => `<button class="${P.getEngine() === v ? 'on' : ''}" data-eng="${v}">${l}</button>`).join('');
+  openSheet(`<h3>Проверка плеера</h3>
+    <p class="muted" style="margin:0 0 10px;font-size:14px">Способ воспроизведения. Переключи и сравни паузу и перемотку на слух:</p>
+    <div class="seg" id="engSeg">${engBtns()}</div>
+    <p class="muted" style="margin:10px 0;font-size:13px">A — как сейчас. B — песня отдаётся плееру как файл из интернета (так работают онлайн-плееры).</p>
+    <button class="btn primary" id="diagRun" style="width:100%">Запустить замер (≈20 с, будет играть музыка)</button>
+    <pre id="diagOut" style="white-space:pre-wrap;font-size:12.5px;line-height:1.4;margin:12px 0;user-select:text;-webkit-user-select:text"></pre>
+    <button class="btn" id="diagCopy" style="width:100%;display:none">Скопировать результат</button>`, (sh) => {
+    $('#engSeg', sh).onclick = e => { const b = e.target.closest('[data-eng]'); if (!b) return; tap(); P.setEngine(b.dataset.eng); P.reopen(); $('#engSeg', sh).innerHTML = engBtns(); };
+    $('#diagRun', sh).onclick = () => runDiag(sh);
+    $('#diagCopy', sh).onclick = async () => { try { await navigator.clipboard.writeText($('#diagOut', sh).textContent); toast('Скопировано'); } catch {} };
+  });
+}
+async function runDiag(sh) {
+  const out = $('#diagOut', sh), btn = $('#diagRun', sh); btn.disabled = true;
+  const log = s => { out.textContent += s + '\n'; };
+  out.textContent = '';
+  const id = P.state.current || [...S.tracks.keys()][0];
+  if (!id) { log('Нет треков'); btn.disabled = false; return; }
+  P.pause();
+  const blob = await db.blob(id);
+  // both test players are started inside this tap (iPhone allows play only from a tap)
+  const mkA = src => { const a = new Audio(); a.setAttribute('playsinline', ''); a.preload = 'auto'; a.src = src; return a; };
+  const bu = URL.createObjectURL(blob);
+  const A = mkA(bu), B = navigator.serviceWorker?.controller ? mkA(P.swUrl(id)) : null;
+  const starts = [A, B].filter(Boolean).map(a => { const t0 = performance.now(); return a.play().then(() => performance.now() - t0, e => 'ошибка ' + e.name); });
+  const ev = (a, name, ms = 4000) => new Promise(r => { const t0 = performance.now(); const f = () => { a.removeEventListener(name, f); r(Math.round(performance.now() - t0)); }; a.addEventListener(name, f); setTimeout(() => { a.removeEventListener(name, f); r('>' + ms); }, ms); });
+  const moved = (a, from, ms = 4000) => new Promise(r => { const t0 = performance.now(); const k = () => { if (a.currentTime > from + 0.05 && !a.seeking) return r(Math.round(performance.now() - t0)); if (performance.now() - t0 > ms) return r('>' + ms); setTimeout(k, 10); }; k(); });
+  const med = xs => { const n = xs.filter(x => typeof x === 'number').sort((a, b) => a - b); return n.length ? n[n.length >> 1] + ' мс' : String(xs[0]); };
+  const st = await Promise.all(starts);
+  const ver = navigator.userAgent.match(/OS (\d+[_\d]*)/)?.[1]?.replace(/_/g, '.') || '';
+  log(`Vibra ${VERSION} · iOS ${ver} · ${P.getEngine()} · EQ ${S.set.eqOn ? 'вкл' : 'выкл'} · ${(blob.type || '?')} ${fmtSize(blob.size)}`);
+  for (const [name, a, s0] of [['A (blob)', A, st[0]], ['B (как файл)', B, st[1]]]) {
+    if (!a) { log(`${name}: нет service worker`); continue; }
+    (a === A ? B : A)?.pause();
+    log(`\n${name}\nзапуск: ${typeof s0 === 'number' ? Math.round(s0) + ' мс' : s0}`);
+    if (typeof s0 !== 'number') continue;
+    if (a.paused) { const p = a.play(); await p.catch(() => {}); }
+    await new Promise(r => setTimeout(r, 600));
+    const d = a.duration || 60;
+    const seeks = [], sounds = [];
+    for (let k = 0; k < 4; k++) {
+      const to = Math.min(d - 5, 10 + k * 15); const s1 = ev(a, 'seeked'); a.currentTime = to;
+      seeks.push(await s1); sounds.push(await moved(a, to)); await new Promise(r => setTimeout(r, 250));
+    }
+    log(`перемотка: готово за ${med(seeks)}, звук пошёл через ${med(sounds)}`);
+    let to = 5; const t0 = performance.now();
+    for (let k = 0; k < 6; k++) { to = Math.min(d - 5, to + 7); a.currentTime = to; await new Promise(r => setTimeout(r, 60)); }
+    const last = await moved(a, to); log(`6 перемоток подряд: звук с последнего места через ${typeof last === 'number' ? last : last} мс после последней (всего ${Math.round(performance.now() - t0)} мс)`);
+    const pz = []; const pl = [];
+    for (let k = 0; k < 3; k++) {
+      const p1 = ev(a, 'pause'); const t1 = performance.now(); a.pause(); await p1; pz.push(Math.round(performance.now() - t1));
+      await new Promise(r => setTimeout(r, 300));
+      const at = a.currentTime; const t2 = performance.now(); a.play().catch(() => {}); const m = await moved(a, at); pl.push(m); void t2;
+      await new Promise(r => setTimeout(r, 300));
+    }
+    log(`пауза (событие): ${med(pz)} · после «играть» звук через ${med(pl)}`);
+    const tg0 = performance.now(); for (let k = 0; k < 12; k++) { k % 2 ? a.play().catch(() => {}) : a.pause(); await new Promise(r => setTimeout(r, 50)); }
+    const settle = await moved(a, a.currentTime, 5000);
+    log(`12 быстрых пауза/плей: после последнего звук через ${settle} мс (всего ${Math.round(performance.now() - tg0)} мс)`);
+    a.pause();
+  }
+  [A, B].forEach(a => { if (a) { a.pause(); a.removeAttribute('src'); a.load(); } });
+  URL.revokeObjectURL(bu);
+  log('\nГотово. Нажми «Скопировать» и пришли мне.');
+  $('#diagCopy', sh).style.display = ''; btn.disabled = false;
 }
 async function fillStorage() {
   const used = $('#stUsed'); if (!used) return;
@@ -1476,6 +1546,7 @@ const A = {
   receive: () => receiveSheet(),
   sendLib: () => sendFromLibrary(),
   // settings
+  diag: () => { tap(); diagSheet(); },
   persist: async () => { try { await navigator.storage.persist(); } catch {} fillStorage(); },
   exportAll: async () => {
     const ts = [...S.tracks.values()]; if (!ts.length) return;

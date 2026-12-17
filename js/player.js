@@ -106,7 +106,7 @@ function ensureGraph() {
 }
 // An element once wired into Web Audio can't leave it: the song moves to fresh elements at the same spot.
 function freshEls(graph) {
-  const t = position(), was = state.playing, id = state.current, url = objUrls.get(audio);
+  const t = position(), was = state.playing, id = state.current, url = objUrls.get(audio), src = audio.getAttribute('src');
   els.forEach(e => { e.pause(); const u = objUrls.get(e); if (u && u !== url) URL.revokeObjectURL(u); });
   objUrls.clear(); holds.clear();
   if (ctx) { try { ctx.close(); } catch {} }
@@ -114,9 +114,10 @@ function freshEls(graph) {
   els = [mk(), mk(), mk()];
   setActive(els[0]);
   if (graph) ensureGraph();
-  if (!url) return;
-  objUrls.set(audio, url); holds.set(audio, id);
-  audio.src = url; srcAt = performance.now();
+  if (!src || !id) return;
+  if (url) objUrls.set(audio, url);
+  holds.set(audio, id);
+  audio.src = src; srcAt = performance.now(); fresh = true;
   pausedAt = t;
   const a = audio;
   a.addEventListener('loadedmetadata', () => { if (a === audio && Math.abs(a.currentTime - t) > 0.3) try { a.currentTime = t; } catch {} }, { once: true });
@@ -210,8 +211,21 @@ async function runFix() {
 }
 
 // ---------- loading ----------
+// how the file reaches the <audio> element: 'blob' (object URL) or 'sw' (the service worker serves it
+// like a normal web file, with byte ranges — what online players do)
+let engine = localStorage.getItem('vibra.engine') || 'blob';
+export const getEngine = () => engine;
+export function reopen() { freshEls(!!cfg.eqOn); }
+export function setEngine(v) { engine = v; localStorage.setItem('vibra.engine', v); holds.clear(); }
+let srcN = 0;
+export const swUrl = (id, n = ++srcN) => `__audio/${encodeURIComponent(id)}?n=${n}`;
 function setSrc(e, id, blob) {
   const old = objUrls.get(e);
+  if (engine === 'sw' && navigator.serviceWorker?.controller) {
+    objUrls.delete(e); holds.set(e, id); e.src = swUrl(id);
+    if (old) URL.revokeObjectURL(old);
+    return;
+  }
   const url = URL.createObjectURL(blob);
   objUrls.set(e, url); holds.set(e, id);
   e.src = url;
@@ -239,7 +253,7 @@ async function primeAround() {
 let loadTok = 0;
 async function load(i, autoplay = true) {
   const tok = ++loadTok;
-  pausedAt = null; seekTo = null; seekPend = null;
+  pausedAt = null; seekTo = null;
   commitListen();
   state.index = i;
   const id = state.current;
@@ -267,7 +281,7 @@ async function load(i, autoplay = true) {
 // iPhone fades the sound out on pause()/seek by itself, and runs every play/pause/seek one after another, so
 // fast taps used to pile up and play out later. Here: `muted` cuts the sound on the tap (it acts at once),
 // and the element gets only the last wish — taps in a burst are merged, never queued.
-let want = false, lastOp = 0, opT = 0, seekPend = null, fresh = false; // fresh: a new song was put in, start it
+let want = false, lastOp = 0, opT = 0, fresh = false; // fresh: a new song was put in, start it
 function apply() {
   clearTimeout(opT);
   const gap = performance.now() - lastOp;
@@ -285,16 +299,12 @@ function apply() {
     a.pause();
   }
 }
+// every tap seeks at once (a newer seek simply replaces a running one): the sound follows each tap
 function doSeek(t) {
-  if (want) audio.muted = true; // no bit of the old spot (nor iPhone's fade) after the tap
   try { audio.currentTime = t; } catch {}
-  if (!audio.seeking) { seekTo = null; if (want) audio.muted = false; }
+  if (!audio.seeking) seekTo = null;
 }
-function setTime(t) {
-  seekTo = t; lastT = t;
-  if (audio.seeking) { seekPend = t; return; } // a seek is running: only the last target is used
-  doSeek(t);
-}
+function setTime(t) { seekTo = t; lastT = t; doSeek(t); }
 // while paused it is exactly where pause was pressed; while a seek runs, where it is going
 export const position = () => pausedAt ?? seekTo ?? audio.currentTime;
 
@@ -444,11 +454,9 @@ if ('mediaSession' in navigator) {
 
 // listeners on every element, acting only for the current one
 const on = (ev, f) => { handlers.push([ev, f]); els.forEach(e => e.addEventListener(ev, x => { if (e === audio) f(x); })); };
-on('seeked', () => {
-  if (seekPend != null) { const t = seekPend; seekPend = null; doSeek(t); return; }
-  seekTo = null;
-  if (want) audio.muted = false;
-});
+on('seeked', () => { if (!audio.seeking) seekTo = null; });
+// never stay silent by mistake: whenever the song really plays and should be heard, unmute
+on('playing', () => { if (want) audio.muted = false; });
 on('timeupdate', () => {
   if (audio.seeking) return;
   const t = audio.currentTime, d = t - lastT;
