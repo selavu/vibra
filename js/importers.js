@@ -107,40 +107,50 @@ export function markSource(item, tag) {
 }
 
 export async function fetchTikTok(url, onStatus) { return markSource(await tiktokItem(url, onStatus), 'TT'); }
+// The video's own description, author and picture (not the sound's): it's the video the user saved.
+async function tikMeta(d) {
+  if (!d) return null;
+  const mi = d.music_info || {};
+  const caption = (d.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim();
+  let cover = null;
+  for (const u of [d.cover, d.origin_cover, d.ai_dynamic_cover, mi.cover].filter(Boolean)) {
+    try { const c = await fetchT(u, {}, 10000); if (c.ok) { const b = await c.blob(); if (b.size > 1000 && /^image/.test(b.type || 'image/')) { cover = b; break; } } } catch {}
+  }
+  return {
+    title: caption.slice(0, 80) || mi.title || 'TikTok ' + (d.id || ''),
+    artist: d.author?.nickname || d.author?.unique_id || mi.author || '',
+    album: mi.album || '', cover, duration: +mi.duration || 0,
+  };
+}
 async function tiktokItem(url, onStatus) {
   url = url.trim();
   onStatus?.('fetch');
   const idFromUrl = (url.match(/\/(?:video|photo)\/(\d{8,})/) || [])[1];
-  let d = null, apiErr = null;
-  try { d = await tikwmInfo(url); } catch (e) { apiErr = e; }
-  if (!d) return fetchViaCobalt(url, onStatus);
-  const id = d?.id || idFromUrl;
-  const mi = d?.music_info || {};
-  onStatus?.('download');
-  // 1) the sound itself (mp3); 2) tikwm's own video proxy (has CORS); 3) TikTok CDN video
-  let blob = await tryFetchBlob([d?.music, mi.play]);
-  let type = 'audio/mpeg', fileExt = 'mp3';
-  if (!blob) {
-    blob = await tryFetchBlob(id ? [
-      `${TIKWM[0]}/video/media/play/${id}.mp4`, `${TIKWM[0]}/video/media/hdplay/${id}.mp4`, `${TIKWM[1]}/video/media/play/${id}.mp4`,
-    ] : []) || await tryFetchBlob([d?.play, d?.hdplay, d?.wmplay]);
-    if (blob) { type = 'video/mp4'; fileExt = 'mp4'; }
+  let d = null;
+  try { d = await tikwmInfo(url); } catch (e) { console.warn('tikwm', e.message); }
+  const meta = await tikMeta(d);
+  if (d) {
+    const id = d.id || idFromUrl, mi = d.music_info || {};
+    onStatus?.('download');
+    // 1) the sound itself (mp3); 2) tikwm's own video proxy (has CORS); 3) TikTok CDN video
+    let blob = await tryFetchBlob([d.music, mi.play]);
+    let type = 'audio/mpeg', fileExt = 'mp3';
+    if (!blob) {
+      blob = await tryFetchBlob(id ? [
+        `${TIKWM[0]}/video/media/play/${id}.mp4`, `${TIKWM[0]}/video/media/hdplay/${id}.mp4`, `${TIKWM[1]}/video/media/play/${id}.mp4`,
+      ] : []) || await tryFetchBlob([d.play, d.hdplay, d.wmplay]);
+      if (blob) { type = 'video/mp4'; fileExt = 'mp4'; }
+    }
+    if (blob) {
+      return makeTrack(new Blob([blob], { type }), {
+        source: 'tiktok',
+        fileName: `${meta.title}.${fileExt}`.replace(/[\\/:*?"<>|]/g, ''),
+        meta: { ...meta, duration: type === 'audio/mpeg' ? meta.duration : 0 },
+      });
+    }
   }
-  if (!blob) return fetchViaCobalt(url, onStatus);
-  // the video's own description and picture (not the sound's): it's the video the user saved
-  const caption = (d?.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim();
-  let cover = null;
-  for (const u of [d?.cover, d?.origin_cover, mi.cover].filter(Boolean)) {
-    try { const c = await fetchT(u, {}, 10000); if (c.ok) { const b = await c.blob(); if (b.size > 1000 && /^image/.test(b.type || 'image/')) { cover = b; break; } } } catch {}
-  }
-  const title = caption.slice(0, 80) || mi.title || 'TikTok ' + (id || '');
-  const artist = d?.author?.nickname || mi.author || '';
-  const file = new Blob([blob], { type });
-  return makeTrack(file, {
-    source: 'tiktok',
-    fileName: `${title}.${fileExt}`.replace(/[\\/:*?"<>|]/g, ''),
-    meta: { title, artist, album: mi.album || '', cover, duration: type === 'audio/mpeg' ? (mi.duration || 0) : 0 },
-  });
+  // the file through cobalt — but the title, author and cover still from TikTok's data (asked again if needed)
+  return fetchViaCobalt(url, onStatus, meta || (async () => tikMeta(await tikwmInfo(url).catch(() => null))));
 }
 
 // ---------- YouTube / Instagram / TikTok / SoundCloud … via cobalt servers ----------
@@ -185,8 +195,10 @@ async function linkMeta(url, filename) {
       }
     } else if (isTikTok(url)) {
       const j = await (await fetchT(`https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`, {}, 8000)).json();
-      Object.assign(meta, { title: (j.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'TikTok', artist: j.author_name || '' });
-      try { const c = await fetchT(j.thumbnail_url, {}, 8000); if (c.ok) meta.cover = await c.blob(); } catch {}
+      const title = (j.title || '').replace(/#\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (title) meta.title = title;
+      if (j.author_name) meta.artist = j.author_name;
+      if (j.thumbnail_url) try { const c = await fetchT(j.thumbnail_url, {}, 8000); if (c.ok) meta.cover = await c.blob(); } catch {}
     }
   } catch {}
   if (!meta.title && isInstagram(url)) {
@@ -237,7 +249,8 @@ export async function fetchYouTube(url, onStatus) {
   catch (e) { onStatus?.('fetch'); return fetchViaInvidious(url, onStatus); }
 }
 
-export async function fetchViaCobalt(url, onStatus) {
+// known: title/artist/cover already found elsewhere (or a function that finds them), used before linkMeta
+export async function fetchViaCobalt(url, onStatus, known = null) {
   onStatus?.('fetch');
   const servers = await cobaltServers();
   let lastErr = 'no server';
@@ -264,7 +277,9 @@ export async function fetchViaCobalt(url, onStatus) {
         const blob = await streamBlob(dl, (p, got) => onStatus?.('download', p, got));
         if (blob.size < 1000 || /text|json|html/.test(blob.type)) { lastErr = 'empty'; continue; }
         const isVideo = mode === 'auto' && !/^audio/.test(blob.type) && !/\.(mp3|m4a|opus|ogg)$/i.test(filename);
-        const meta = await linkMeta(url, filename);
+        let k = typeof known === 'function' ? await known().catch(() => null) : known;
+        const meta = k?.title ? { ...k, duration: 0 } : await linkMeta(url, filename);
+        if (!meta.title && isTikTok(url)) meta.title = 'TikTok';
         const type = isVideo ? 'video/mp4' : /mp3$/i.test(filename) || /mpeg/.test(blob.type) || mode === 'audio' ? 'audio/mpeg' : (blob.type || 'audio/mp4');
         const e = isVideo ? 'mp4' : type === 'audio/mpeg' ? 'mp3' : (ext(filename) || 'm4a');
         return makeTrack(new Blob([blob], { type }), {

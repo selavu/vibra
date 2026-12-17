@@ -80,11 +80,7 @@
 [data-theme="y2016"] .hdr .ibtn { color: #fff4ea; background: rgba(60, 25, 20, .22); }
 [data-theme="y2016"] .hdr h1, [data-theme="y2016"] .hdr h2 { text-shadow: 0 1px 12px rgba(120, 50, 30, .35); }
 [data-theme="y2016"] .chip.on, [data-theme="y2016"] .btn.primary { color: #2a1a16; }
-/* windows that open over everything (menus, queue, messages) are solid: nothing shows through them */
-[data-theme="y2016"] .sheet { background: linear-gradient(180deg, #3a2226, #24171b 60%, #1d1316); }
-[data-theme="y2016"] .sheet .grab { background: rgba(255, 236, 220, .25); }
-[data-theme="y2016"] .toast { background: #3a2427; border-color: rgba(255, 222, 196, .18); }
-[data-theme="y2016"] .backdrop { background: rgba(20, 10, 10, .55); }
+[data-theme="y2016"] .sheet .grab { background: rgba(255, 236, 220, .3); }
 
 [data-theme="mono"] .btn.primary, [data-theme="mono"] .fab, [data-theme="mono"] .bigplay { color: #000 }
 
@@ -385,3 +381,25 @@ html, button, a, input, label { touch-action: manipulation; }
 
 .full .ctrls .ibtn.small.skipb svg.i { width: 30px; height: 30px; }
 @media (max-width: 400px) { .full .ctrls .bigplay { width: 66px; height: 66px; } .full .ctrls .ibtn svg.i { width: 27px; height: 27px; } .full .ctrls .ibtn.small.skipb svg.i { width: 27px; height: 27px; } }
+
+/* Liquid Glass: menus, queue and messages float over the screen as frosted glass — what's behind is blurred
+   so much that only its colours show through, with a bright rim and a soft highlight on top */
+:root { --glass: rgba(30, 30, 38, .5); --glass-rim: rgba(255, 255, 255, .2); --glass-hi: rgba(255, 255, 255, .12); }
+[data-theme="y2016"] { --glass: rgba(58, 30, 32, .48); --glass-rim: rgba(255, 228, 206, .24); --glass-hi: rgba(255, 236, 220, .14); }
+[data-theme="light"] { --glass: rgba(255, 255, 255, .58); --glass-rim: rgba(255, 255, 255, .85); --glass-hi: rgba(255, 255, 255, .6); }
+[data-theme="mono"] { --glass: rgba(16, 16, 16, .55); --glass-rim: rgba(255, 255, 255, .22); --glass-hi: rgba(255, 255, 255, .1); }
+.sheet, .toast {
+  background: linear-gradient(180deg, var(--glass-hi), transparent 120px), var(--glass);
+  -webkit-backdrop-filter: blur(34px) saturate(180%); backdrop-filter: blur(34px) saturate(180%);
+  border: 1px solid var(--glass-rim);
+  box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 0 0 .5px rgba(255, 255, 255, .06), 0 18px 60px rgba(0, 0, 0, .4);
+}
+.sheet {
+  left: 8px; right: 8px; bottom: 8px; border-radius: 32px;
+  padding-bottom: calc(var(--pad-b) + 8px); max-height: calc(88vh - 8px);
+}
+.sheet .act + .act, .sheet .head { border-color: var(--glass-rim); }
+.toast { border-radius: 22px; }
+.backdrop { background: rgba(0, 0, 0, .22); }
+[data-theme="light"] .sheet, [data-theme="light"] .toast { box-shadow: inset 0 1px 0 #fff, 0 18px 60px rgba(0, 0, 0, .18); }
+@media (prefers-reduced-transparency: reduce) { .sheet, .toast { background: var(--bg2); -webkit-backdrop-filter: none; backdrop-filter: none; } }

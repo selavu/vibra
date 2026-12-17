@@ -204,7 +204,7 @@ function waStart(at) {
   at = Math.max(0, Math.min(at, buf.duration - 0.05));
   const s = c.createBufferSource();
   s.buffer = buf; s.connect(filters[0]);
-  s.onended = () => { if (src !== s) return; src = null; offset = buf.duration; if (want) next(true); };
+  s.onended = () => { if (src !== s) return; src = null; offset = buf.duration; if (want) endOfSong(); };
   s.start(0, at);
   src = s; startAt = c.currentTime - at; offset = at; mode = 'wa';
   return true;
@@ -244,7 +244,7 @@ export function pause() {
   if (mode === 'wa') { offset = position(); waStop(); }
   else if (bufOf(state.current) && !document.hidden) { offset = media.currentTime; elKill(); mode = 'wa'; }
   else { offset = media.currentTime; media.pause(); }
-  emit(); saveListen();
+  emit();
 }
 export function toggle() { state.playing ? pause() : play(); }
 export function stop() { want = false; state.playing = false; waStop(); elKill(); emit(); }
@@ -309,21 +309,26 @@ function tick() {
     emit('time');
     const dur = duration();
     // element with a header that claims extra length (silence after the song): end on time
-    if (mode === 'el' && dur && p >= dur - 0.05 && media.duration > dur * 1.04) { next(true); return; }
+    if (mode === 'el' && dur && p >= dur - 0.05 && media.duration > dur * 1.04) { endOfSong(); return; }
     if ('mediaSession' in navigator && dur) { try { navigator.mediaSession.setPositionState({ duration: dur, position: Math.min(p, dur), playbackRate: 1 }); } catch {} }
   }, 250);
 }
+// a play counts when the song was heard for 30 s (or half of a short one), or when it played to its end
+// (also after seeking near the end: the user let it finish)
+let reachedEnd = false;
 function saveListen() {
-  const id = state.current;
-  if (id && listened > 1) {
+  const id = state.current, end = reachedEnd;
+  reachedEnd = false;
+  if (id && (listened > 1 || end)) {
     const t = getTrack(id);
-    onPlayed(id, listened, listened >= Math.min(30, (t?.duration || 60) * 0.5));
+    onPlayed(id, listened, end || listened >= Math.min(30, (t?.duration || 60) * 0.5));
   }
   listened = 0;
 }
+function endOfSong() { reachedEnd = true; next(true); }
 window.addEventListener('pagehide', saveListen);
 
-media.addEventListener('ended', () => { if (mode === 'el' && want) next(true); });
+media.addEventListener('ended', () => { if (mode === 'el' && want) endOfSong(); });
 media.addEventListener('seeked', () => { seekTarget = null; });
 // paused by iOS itself (headphones out, Bluetooth gone, a call)
 media.addEventListener('pause', () => { if (mode === 'el' && want && media.getAttribute('src') && !media.ended && media.paused) { want = false; state.playing = false; offset = media.currentTime; emit(); } });
@@ -405,7 +410,7 @@ export function setQueue(ids, start = 0, { shuffle } = {}) {
 }
 export function next(auto = false) {
   if (!state.queue.length) return;
-  if (auto && state.repeat === 'one') { seek(0); if (!want) play(); else if (mode === 'el') { elSeek(0); media.play().catch(() => {}); } return; }
+  if (auto && state.repeat === 'one') { saveListen(); lastPos = 0; seek(0); if (!want) play(); else if (mode === 'el') { elSeek(0); media.play().catch(() => {}); } return; }
   let i = state.index + 1;
   if (i >= state.queue.length) {
     if (state.repeat === 'all' || !auto) i = 0;

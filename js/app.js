@@ -7,7 +7,7 @@ import { makeTrack, kindOf, fetchTikTok, isTikTok, fetchUrl, packBundle, unpackB
 import { searchLyrics, searchByWords, parseLRC, transcribe } from './lyrics.js';
 import * as X from './transfer.js';
 
-const VERSION = '1.9.1';
+const VERSION = '1.9.2';
 
 // ---------------- state ----------------
 const DEFAULTS = {
@@ -889,6 +889,7 @@ function skipIcon(dir) {
   const arc = dir < 0 ? '<path d="M4.5 9A8 8 0 1 1 4 13"/><path d="M4 4.5V9h4.5"/>' : '<path d="M19.5 9A8 8 0 1 0 20 13"/><path d="M20 4.5V9h-4.5"/>';
   return `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${arc}<text x="12" y="15.6" text-anchor="middle" font-size="${n > 99 ? 6 : 8}" font-weight="700" fill="currentColor" stroke="none" font-family="-apple-system,system-ui,sans-serif">${n}</text></svg>`;
 }
+let coverSwipe = 0;
 function renderFull(swap) {
   const t = tr(P.state.current);
   if (!t) { closeFull(); return; }
@@ -932,10 +933,42 @@ function renderFull(swap) {
   lyrIdx = -1;
   // swipe down to close
   const full = $('.full');
-  let y0 = null;
-  full.addEventListener('touchstart', e => { if (e.target.closest('input,.lyrics')) return; y0 = e.touches[0].clientY; }, { passive: true });
-  full.addEventListener('touchmove', e => { if (y0 == null) return; const dy = e.touches[0].clientY - y0 - 14; if (dy > 0) { full.style.animation = 'none'; full.style.transition = 'none'; full.style.transform = `translateY(${dy}px)`; } }, { passive: true });
-  full.addEventListener('touchend', e => { if (y0 == null) return; const dy = e.changedTouches[0].clientY - y0; y0 = null; if (dy > 144) closeFull(); else { full.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1)'; full.style.transform = ''; } });
+  // swipe down anywhere: close; swipe sideways on the cover: right → next song, left → previous (first → last)
+  let y0 = null, x0 = null, axis = null, cov = null;
+  full.addEventListener('touchstart', e => {
+    if (e.target.closest('input,.lyrics')) return;
+    y0 = e.touches[0].clientY; x0 = e.touches[0].clientX; axis = null;
+    cov = e.target.closest('.bigcov');
+  }, { passive: true });
+  full.addEventListener('touchmove', e => {
+    if (y0 == null) return;
+    const dx = e.touches[0].clientX - x0, dy = e.touches[0].clientY - y0;
+    if (!axis && Math.hypot(dx, dy) > 10) axis = cov && Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+    if (axis === 'x') { cov.style.transition = 'none'; cov.style.transform = `translateX(${dx}px) rotate(${dx / 40}deg)`; cov.style.opacity = Math.max(.35, 1 - Math.abs(dx) / 500); }
+    else if (axis === 'y' && dy - 14 > 0) { full.style.animation = 'none'; full.style.transition = 'none'; full.style.transform = `translateY(${dy - 14}px)`; }
+  }, { passive: true });
+  full.addEventListener('touchend', e => {
+    if (y0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0, ax = axis; y0 = null; axis = null;
+    if (ax === 'x') {
+      const c = cov; cov = null;
+      if (Math.abs(dx) > 70) {
+        const dir = dx > 0 ? 1 : -1;
+        c.style.transition = 'transform .18s ease-in, opacity .18s'; c.style.transform = `translateX(${dir * 120}vw) rotate(${dir * 8}deg)`; c.style.opacity = '0';
+        coverSwipe = dir;
+        tap();
+        if (dir > 0) P.next();
+        else { const q = P.state.queue.length; if (q) P.jump(P.state.index > 0 ? P.state.index - 1 : q - 1); }
+      } else { c.style.transition = 'transform .3s cubic-bezier(.2,.9,.3,1), opacity .3s'; c.style.transform = ''; c.style.opacity = ''; }
+      return;
+    }
+    if (dy > 144) closeFull(); else { full.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1)'; full.style.transform = ''; }
+  });
+  // the new cover comes in from the side it was swiped towards
+  if (coverSwipe) {
+    const c = $('.full .bigcov'), dir = coverSwipe; coverSwipe = 0;
+    if (c) { c.style.transition = 'none'; c.style.transform = `translateX(${-dir * 60}vw)`; c.style.opacity = '0'; requestAnimationFrame(() => requestAnimationFrame(() => { c.style.transition = 'transform .32s cubic-bezier(.2,.9,.3,1), opacity .25s'; c.style.transform = ''; c.style.opacity = ''; })); }
+  }
   updateTime();
   if (swap) setTimeout(() => $('.full')?.classList.remove('swap', 'next', 'prev'), 500);
 }
